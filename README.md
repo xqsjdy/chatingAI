@@ -195,7 +195,7 @@ pytest tests/ -v --html=report.html --self-contained-html
 本项目遵循 MIT 许可证。
 
 # 效果展示
-[对话示例](screenshot.png)
+![对话示例](screenshot.png)
 
 ## 测试报告
 

@@ -16,6 +16,11 @@
 <body>
     <h2>AI 聊天助手</h2>
     <div id="chat-box"></div>
+    <div style="margin-bottom: 10px;">
+    <input type="file" id="fileInput" accept=".pdf,.txt">
+    <button onclick="uploadFile()">上传文档</button>
+    <span id="uploadStatus" style="margin-left: 10px; font-size: 12px;"></span>
+</div>
     <div id="input-area">
         <input type="text" id="message-input" placeholder="输入消息...">
         <button onclick="sendMessage()">发送</button>
@@ -57,6 +62,29 @@
         document.getElementById("message-input").addEventListener("keypress", function(e) {
             if (e.key === "Enter") sendMessage();
         });
+        async function uploadFile() {
+    const fileInput = document.getElementById("fileInput");
+    const file = fileInput.files[0];
+    if (!file) return;
+
+    const formData = new FormData();
+    formData.append("file", file);
+
+    const statusSpan = document.getElementById("uploadStatus");
+    statusSpan.innerText = "上传中...";
+
+    try {
+        const response = await fetch("http://localhost:8000/upload", {
+            method: "POST",
+            body: formData
+        });
+        const data = await response.json();
+        statusSpan.innerText = data.message || "上传成功";
+    } catch (error) {
+        statusSpan.innerText = "上传失败";
+        console.error(error);
+    }
+}
     </script>
 </body>
 </html>
