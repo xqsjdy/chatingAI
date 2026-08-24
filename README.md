@@ -79,7 +79,6 @@ uvicorn backend:app --reload --port 8000
 
 6. 使用浏览器打开 `frontend.html` 文件，即可进行对话测试。
 
-> **注意**：国内网络环境下，若 HuggingFace 模型下载超时，可在 `backend.py` 顶部添加 `os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"` 使用国内镜像。
 
 ## API 接口说明
 
@@ -173,13 +172,11 @@ pytest tests/ -v --html=report.html --self-contained-html
 
 测试过程中发现并修复了 3 个接口缺陷：
 
-1. **变量拼写错误**：上传接口中 `temp_path` 误写为 `temyp_path`，导致 500 错误
-2. **API 兼容性问题**：向量库调用新版 langchain-chroma 已移除的 `persist()` 方法，导致运行时异常
-3. **边界值缺陷**：空消息未做业务校验，通过 FastAPI 参数校验后调用 AI 接口报错返回 500，新增非空校验返回 400
+1. **API 兼容性问题**：向量库调用新版 langchain-chroma 已移除的 `persist()` 方法，导致运行时异常
+2. **边界值缺陷**：空消息未做业务校验，通过 FastAPI 参数校验后调用 AI 接口报错返回 500，新增非空校验返回 400
 
 ## 注意事项
 
-- 请勿将 `.env` 文件提交至版本控制系统，以防止 API 密钥泄露。
 - 默认保留最近 10 轮对话历史作为上下文，避免超出模型 token 限制。
 - 对话历史存储在内存中，服务重启后会丢失。
 - 上传的文档会持久化到 `chroma_db/` 目录，重启后知识库仍然有效。
@@ -196,3 +193,10 @@ pytest tests/ -v --html=report.html --self-contained-html
 ## 许可证
 
 本项目遵循 MIT 许可证。
+
+# 效果展示
+[对话示例](screenshot.png)
+
+## 测试报告
+
+![测试报告](test_report.png)
