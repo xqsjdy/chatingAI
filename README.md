@@ -11,7 +11,7 @@
 - **RESTful API**：提供 `/chat`（对话）和 `/upload`（文件上传）两个核心接口。
 - **前端交互**：HTML/JS 实现的聊天界面，支持实时消息收发。
 - **配置管理**：使用 `.env` 文件存储 API 密钥，避免硬编码。
-- **接口自动化测试**：基于 pytest + Postman 搭建完整的接口测试体系，覆盖正常流、异常流、边界值场景。
+- **接口自动化测试**：基于 pytest + Postman +JMeter 搭建完整的接口功能与性能测试体系，覆盖正常流、异常流、多轮对话、参数化、并发压测场景。
 
 ## 技术架构
 
@@ -24,7 +24,8 @@
 | 文本嵌入模型 | sentence-transformers（paraphrase-multilingual-MiniLM-L12-v2） |
 | 文本切分 | langchain-text-splitters |
 | PDF 解析 | pypdf |
-| 自动化测试 | pytest + Requests + pytest-html |
+| 功能自动化测试 | pytest + Requests + pytest-html |
+| 性能/接口测试 | Apache JMeter（CSV 参数化、并发压测、HTML 报告） |
 | 接口调试 | Postman |
 | 环境变量 | python-dotenv |
 
@@ -42,9 +43,14 @@ chatingAI/
 ├── README.md               # 项目文档
 └── tests/                  # 自动化测试
     ├── __init__.py
-    ├── conftest.py         # 全局 fixture（base_url、unique_session_id）
-    ├── test_chat.py        # 聊天接口测试用例
-    └── test_upload.py      # 文件上传接口测试用例
+    └── conftest.py         # 全局 fixture（base_url、unique_session_id）
+├── unique_session_id
+│   ├── test_chat.py        # 聊天接口测试用例
+│   └── test_upload.py      # 文件上传接口测试用例
+└── jmeter/                 # JMeter 性能与接口测试
+    ├── chatingAI.jmx       # JMeter 测试计划（线程组、取样器、断言、监听器）
+    ├── test_data.csv       # CSV 参数化测试数据（多用户模拟）
+    └── report              # 命令行生成的 HTML 测试报告
 ```
 
 ## 部署与运行
@@ -144,12 +150,11 @@ uvicorn backend:app --reload --port 8000
 
 ## 自动化测试
 
-### 测试框架
+### 一、pytest 功能自动化测试
 
 - **pytest + Requests**：接口自动化测试，支持 fixture、参数化、HTML 报告
 - **Postman**：接口调试与集合批量测试
 
-### 运行测试
 
 确保后端服务已启动，然后执行：
 
@@ -161,13 +166,49 @@ pytest tests/ -v
 pytest tests/ -v --html=report.html --self-contained-html
 ```
 
-### 测试覆盖
+**测试覆盖**
 
 | 测试模块 | 用例数 | 覆盖场景 |
 |----------|--------|----------|
 | test_chat.py | 5+ | 正常对话、多轮上下文、缺字段（参数化）、空消息校验 |
 | test_upload.py | 2+ | 正常上传 txt、不支持格式拒绝 |
 
+### 二、JMeter 接口与性能测试
+
+使用 Apache JMeter 对核心接口进行功能验证与并发压测，测试计划位于 `jmeter/chatingAI.jmx`。
+
+**测试场景：**
+
+| 场景 | 说明 |
+|------|------|
+| 接口冒烟测试 | 验证 `/chat` 主路径连通性，JSON 断言校验 `reply` 字段 |
+| 多轮对话测试 | 同一 `session_id` 连续发送多条消息，断言上下文记忆生效 |
+| 文件上传测试 | `/upload`  multipart/form-data 上传 txt，断言返回"成功添加" |
+| 数据驱动测试 | CSV Data Set Config 读取多组用户数据，模拟多用户场景 |
+| 并发压测 | 5 并发用户 × 2 循环，聚合报告分析性能指标 |
+
+**运行方式：**
+```bash
+# GUI 模式（调试脚本用）
+jmeter -t jmeter/chatingAI.jmx
+
+# 命令行非 GUI 模式（正式执行 + 生成 HTML 报告）
+jmeter -n -t jmeter/chatingAI.jmx -l result.jtl -e -o jmeter/report
+```
+报告生成后打开 `jmeter/report/index.html` 查看可视化 Dashboard。
+
+**性能测试结果（本地 5 并发）：**
+
+| 指标 | 值 | 说明 |
+|------|-----|------|
+| 总请求数 | 10 | 5 线程 × 2 循环 |
+| 错误率 | 0.00% | 全部请求成功 |
+| P50（中位数） | 2884 ms | 典型用户响应时间 |
+| P90 | 5550 ms | 90% 请求在 5.55s 内完成 |
+| P99 | 10137 ms | 最差 1% 用户体验 |
+| 吞吐量 | 40.7 /min | 约 0.68 请求/秒 |
+
+> **瓶颈分析**：响应时间主要消耗在外部智谱 AI 大模型 API 的生成调用上，非 FastAPI 后端处理瓶颈。提升吞吐量需从模型选型或异步并发架构入手。
 ### 测试发现的缺陷
 
 测试过程中发现并修复了 3 个接口缺陷：
@@ -188,7 +229,7 @@ pytest tests/ -v --html=report.html --self-contained-html
 - 增加工具调用（Function Calling）功能，实现天气查询、计算等操作
 - 支持流式响应（SSE），提升对话体验
 - 部署至云服务器提供在线演示服务
-- 集成 CI/CD，实现测试自动化执行
+- 集成 CI/CD，实现 pytest + JMeter 测试自动化执行
 
 ## 许可证
 
@@ -199,4 +240,6 @@ pytest tests/ -v --html=report.html --self-contained-html
 
 ## 测试报告
 
-![测试报告](test_report.png)
+![Postman测试报告](postman_report.png)
+
+![JMeter 性能测试报告](jmeter_report.png)

@@ -10,7 +10,7 @@ vectordb = None
 def init_vector_store(persist_dir="./chroma_db"):
     global vectordb
     embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        model_name="C:/Users/Administrator/.cache/huggingface/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/snapshots/e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
         model_kwargs={"device": "cpu"}
     )
 
