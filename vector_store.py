@@ -1,10 +1,19 @@
 import os
+import json
 import hashlib
 import unicodedata
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
+
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+
+# 嵌入模型名：全仓库唯一定义处，构造 embeddings 与 manifest 校验都引用它。
+EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+# manifest 文件名，与 chroma.sqlite3 同级，记录建库时的度量与嵌入模型。
+MANIFEST_NAME = "kb_manifest.json"
 
 # 相似度阈值：低于该值的检索块不返回。当前为占位值，待评测集标定。
 SIMILARITY_THRESHOLD = 0.5
@@ -22,14 +31,36 @@ class VectorStoreNotReady(RuntimeError):
     """向量库尚未初始化即被访问时抛出。"""
 
 
-def _collection_uses_cosine(vs) -> bool:
-    """检查已有 collection 的度量空间是否为 cosine。
+def _ensure_compatible(persist_dir: str) -> None:
+    """校验已存在向量库与当前模型/度量兼容；不兼容报错提示删库重建，库不存在则写入 manifest。
 
-    hnsw:space 只在 collection 首次创建时生效，已存在的库改不了。
-    cosine 要求向量已归一化（模型已 normalize_embeddings），distance∈[0,2]，
-    score=1-distance 才能落在 [0,1] 可解释区间。
+    通过文件系统判定，不触碰 vs._collection 或任何私有属性：
+      - 库已存在（persist_dir 里有 chroma.sqlite3）→ 必须存在 kb_manifest.json，
+        且 hnsw:space == "cosine"、embedding_model == EMBEDDING_MODEL，否则 RuntimeError；
+      - 库不存在 → 写入 {"schema":1, "hnsw:space":"cosine", "embedding_model":MODEL}。
     """
-    return vs._collection.metadata["hnsw:space"] == "cosine"
+    db_file = os.path.join(persist_dir, "chroma.sqlite3")
+    manifest_file = os.path.join(persist_dir, MANIFEST_NAME)
+    if os.path.exists(db_file):
+        if not os.path.exists(manifest_file):
+            raise RuntimeError(
+                "现有向量库缺少 kb_manifest.json（可能是旧版建库）。"
+                f"请删除持久化目录 {persist_dir} 后重建。"
+            )
+        with open(manifest_file, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        if manifest.get("hnsw:space") != "cosine" or manifest.get("embedding_model") != EMBEDDING_MODEL:
+            raise RuntimeError(
+                "现有向量库与当前模型/度量不兼容（manifest 记录的是 "
+                f"hnsw:space={manifest.get('hnsw:space')!r}, model={manifest.get('embedding_model')!r}）。"
+                "hnsw:space/嵌入模型只能在首次建库时指定。"
+                f"请删除持久化目录 {persist_dir} 后重建。"
+            )
+    else:
+        os.makedirs(persist_dir, exist_ok=True)
+        manifest = {"schema": 1, "hnsw:space": "cosine", "embedding_model": EMBEDDING_MODEL}
+        with open(manifest_file, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
 
 
 def get_store():
@@ -48,22 +79,19 @@ def init_vector_store(persist_dir: str = None):
     if _store is not None and _store_dir == persist_dir:
         return _store
 
+    # 校验/写入 manifest（只走文件系统，不触碰 vs 私有属性）
+    _ensure_compatible(persist_dir)
+
     embeddings = HuggingFaceEmbeddings(
-        model_name="BAAI/bge-small-zh-v1.5",
+        model_name=EMBEDDING_MODEL,
         model_kwargs={"device": "cpu"},
-        normalize_embeddings=True,
+        encode_kwargs={"normalize_embeddings": True},
     )
     vs = Chroma(
         persist_directory=persist_dir,
         embedding_function=embeddings,
         collection_metadata={"hnsw:space": "cosine"},
     )
-
-    if not _collection_uses_cosine(vs):
-        raise RuntimeError(
-            "现有向量库的度量空间不是 cosine（可能是旧版/其他度量建库）。"
-            f"请删除持久化目录 {persist_dir} 后重建（hnsw:space 只能在首次建库时指定）。"
-        )
 
     _store = vs
     _store_dir = persist_dir
