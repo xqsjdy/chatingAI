@@ -6,7 +6,7 @@
 
 ## 核心功能
 
-- **多轮对话记忆**：基于会话 ID 维护独立对话历史，支持上下文连贯性，默认保留最近 10 轮对话。
+- **多轮对话记忆**：基于会话 ID 维护独立对话历史，支持上下文连贯性，始终保留 system 消息并保留最近 5 轮成对问答。
 - **知识库问答（RAG）**：支持上传 PDF/TXT 文件构建向量知识库，回答问题时自动检索相关文档片段作为参考。
 - **RESTful API**：提供 `/chat`（对话）和 `/upload`（文件上传）两个核心接口。
 - **前端交互**：HTML/JS 实现的聊天界面，支持实时消息收发。
@@ -21,7 +21,7 @@
 | Web 服务器 | Uvicorn |
 | 大模型 API | 智谱 AI (GLM-4-Flash) |
 | 向量数据库 | Chroma（langchain-chroma） |
-| 文本嵌入模型 | sentence-transformers（paraphrase-multilingual-MiniLM-L12-v2） |
+| 文本嵌入模型 | BAAI/bge-small-zh-v1.5（512 token，cosine 度量） |
 | 文本切分 | langchain-text-splitters |
 | PDF 解析 | pypdf |
 | 功能自动化测试 | pytest + Requests + pytest-html |
@@ -33,20 +33,26 @@
 
 ```
 chatingAI/
-├── backend.py              # FastAPI 应用主逻辑（接口定义、LLM 调用）
+├── backend.py              # FastAPI 应用主逻辑（接口定义、LLM 调用、会话截断）
 ├── vector_store.py         # 向量库初始化、文档添加、相似度检索
 ├── frontend.html           # 前端聊天页面
 ├── requirements.txt        # Python 依赖列表
-├── test_doc.txt            # 测试用样例文件
 ├── .env                    # 环境变量（不纳入版本控制）
 ├── .gitignore              # Git 忽略规则
+├── pytest.ini              # 测试 marker（smoke/regression/eval）与 testpaths 配置
 ├── README.md               # 项目文档
-└── tests/                  # 自动化测试
-    ├── __init__.py
-    └── conftest.py         # 全局 fixture（base_url、unique_session_id）
-├── unique_session_id
+├── eval/                    # RAG 评测
+│   ├── golden.yaml          # 金标集（100 条，含 15% 超纲题）
+│   └── run_eval.py          # 评测脚本（Hit Rate@3、拒答率、Wilson 置信区间）
+├── tests/                  # 自动化测试
+│   ├── __init__.py
+│   ├── conftest.py         # 全局 fixture（base_url、unique_session_id、KB_DIR 隔离、mock_llm）
 │   ├── test_chat.py        # 聊天接口测试用例
-│   └── test_upload.py      # 文件上传接口测试用例
+│   ├── test_upload.py      # 文件上传接口测试用例
+│   ├── cases/
+│   │   └── test_rag_context.py  # RAG 上下文回归用例（第 6 轮上下文失效，P0）
+│   └── test_files/         # 测试用样例文件
+├── .github/workflows/      # CI 工作流（pytest smoke+regression、缓存 HF 模型）
 └── jmeter/                 # JMeter 性能与接口测试
     ├── chatingAI.jmx       # JMeter 测试计划（线程组、取样器、断言、监听器）
     ├── test_data.csv       # CSV 参数化测试数据（多用户模拟）
@@ -105,13 +111,14 @@ uvicorn backend:app --reload --port 8000
 | 字段 | 类型 | 描述 |
 |------|------|------|
 | reply | string | 模型生成的回复内容 |
+| sources | array | 检索命中的参考来源（source + score），无命中时为空数组 |
 
 **示例请求：**
 
 ```json
 {
   "session_id": "user_123",
-  "message": "你好，请介绍一下自己"
+  "message": "什么是RAG？"
 }
 ```
 
@@ -119,7 +126,10 @@ uvicorn backend:app --reload --port 8000
 
 ```json
 {
-  "reply": "你好，我是AI助手，很高兴为你服务。"
+  "reply": "RAG是检索增强生成……",
+  "sources": [
+    { "source": "test_doc.txt", "score": 0.91 }
+  ]
 }
 ```
 
@@ -148,12 +158,23 @@ uvicorn backend:app --reload --port 8000
 }
 ```
 
+### 3. 健康检查
+
+- **端点**：`GET /health`
+- **用途**：存活与就绪探测（负载均衡/监控），返回 `{"status": "ok"}`。
+
 ## 自动化测试
 
 ### 一、pytest 功能自动化测试
 
 - **pytest + Requests**：接口自动化测试，支持 fixture、参数化、HTML 报告
 - **Postman**：接口调试与集合批量测试
+
+```bash
+pytest -q            # 15 条离线用例，不需要 server
+uvicorn backend:app  # 另开终端启动服务
+pytest -m e2e        # 5 条端到端，需要 server 和真实 key
+```
 
 
 确保后端服务已启动，然后执行：
@@ -215,13 +236,16 @@ jmeter -n -t jmeter/chatingAI.jmx -l result.jtl -e -o jmeter/report
 
 1. **API 兼容性问题**：向量库调用新版 langchain-chroma 已移除的 `persist()` 方法，导致运行时异常
 2. **边界值缺陷**：空消息未做业务校验，通过 FastAPI 参数校验后调用 AI 接口报错返回 500，新增非空校验返回 400
+3. **多轮上下文缺陷（P0）**：原实现按 `sessions[session_id][-10:]` 直接截断历史，第 6 轮起会把排首位的 system 消息挤出窗口，导致模型失去检索参考与「不得编造」约束，且截断在不成对位置引起结构错乱。已改为「始终保留 system + 最近 5 轮成对问答 + 当前问题」，并以回归用例 `tests/cases/test_rag_context.py` 锁定
 
 ## 注意事项
 
-- 默认保留最近 10 轮对话历史作为上下文，避免超出模型 token 限制。
+- 多轮对话始终保留 system 消息，并在其基础上保留**最近 5 轮**成对问答 + 当前问题，避免超出模型 token 限制，也防止 system 约束被挤出窗口。
 - 对话历史存储在内存中，服务重启后会丢失。
 - 上传的文档会持久化到 `chroma_db/` 目录，重启后知识库仍然有效。
+- **更换嵌入模型后必须删除旧的 `chroma_db/` 目录再重建**（否则向量维度不匹配会直接报错）。
 - 若更换 API 提供商，需相应修改 `backend.py` 中的 URL 和请求格式。
+- 启动服务后，Swagger 交互式 API 文档地址为 **`/docs`**（如 http://127.0.0.1:8000/docs）。
 
 ## 后续扩展方向
 

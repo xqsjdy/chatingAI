@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  # 夜间评测：真 LLM 生成侧（eval_generation）
+  schedule:
+    - cron: '23 21 * * *'   # 每日 UTC 21:23（本地凌晨，避开整点流量）
+  workflow_dispatch:
+
+jobs:
+  # ---------- PR 主流程：只跑确定性 / 检索侧，不依赖真 LLM ----------
+  pr:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 缓存 HF 模型目录：bge-small-zh-v1.5 只需首次下载，命中即秒过
+      - name: Cache HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ runner.os }}-${{ hashFiles('vector_store.py') }}
+          restore-keys: |
+            hf-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-html httpx pyyaml
+
+      # 门禁只由 smoke / regression 的确定性断言负责（离线，不联网）
+      # TODO: A 阶段接入真评测门禁
+      #   全仓库当前没有任何用例打 eval_retrieval / eval_generation 这两个 marker，
+      #   若在这里用 "... or eval_retrieval" 跑的是空集——假门禁比没有更危险，故先从
+      #   PR 主流程摘除；等 A 阶段真评测用例（golden 召回确定性断言）落地后再接入。
+      - name: Smoke + regression (offline, deterministic gate)
+        run: pytest -m "smoke or regression" -v --tb=short
+
+  # ---------- nightly：真 LLM 生成侧评测（secret 缺失 skip，不 fail） ----------
+  nightly_generation:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-nightly-${{ runner.os }}-${{ hashFiles('vector_store.py') }}
+          restore-keys: |
+            hf-nightly-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-html httpx pyyaml
+
+      # eval_generation 已从 nightly 摘除：全仓库当前 0 个用例打该 marker，
+      # 跑它只是空集假门禁（同样的问题 eval_retrieval 已在 PR/nightly 一并摘除）。
+      # TODO: A 阶段接入真实 LLM 生成侧评测（golden 确定性断言）后，再把
+      #   eval_generation 加回下方 -m 并恢复 RUN_LLM_EVAL / ZHIPU_API_KEY。
+      - name: Nightly offline gate (smoke + regression)
+        env:
+          HF_ENDPOINT: https://hf-mirror.com
+        run: pytest -m "smoke or regression" -v --tb=short

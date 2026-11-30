@@ -4,3 +4,6 @@ __pycache__/
 .idea/
 venv/
 .venv/
+.pytest_cache/
+temp.py
+chroma_db/

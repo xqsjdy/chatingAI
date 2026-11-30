@@ -1,56 +1,176 @@
 import os
+import hashlib
+import unicodedata
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 
-vectordb = None
+# 相似度阈值：低于该值的检索块不返回。当前为占位值，待评测集标定。
+SIMILARITY_THRESHOLD = 0.5
+# 单 block 字数上限（bge-small-zh 上限 512 token，中文约 1 字≈1 token，留余量）
+CHUNK_SIZE = 350
+CHUNK_OVERLAP = 50
+# 持久化目录默认值；可用环境变量 KB_DIR 覆盖（测试时指向临时目录实现隔离）
+DEFAULT_PERSIST_DIR = "./chroma_db"
+
+_store = None
+_store_dir = None
 
 
-def init_vector_store(persist_dir="./chroma_db"):
-    global vectordb
+class VectorStoreNotReady(RuntimeError):
+    """向量库尚未初始化即被访问时抛出。"""
+
+
+def _collection_uses_cosine(vs) -> bool:
+    """检查已有 collection 的度量空间是否为 cosine。
+
+    hnsw:space 只在 collection 首次创建时生效，已存在的库改不了。
+    cosine 要求向量已归一化（模型已 normalize_embeddings），distance∈[0,2]，
+    score=1-distance 才能落在 [0,1] 可解释区间。
+    """
+    return vs._collection.metadata["hnsw:space"] == "cosine"
+
+
+def get_store():
+    """惰性获取全局向量库实例；未初始化时抛出，避免隐式加载模型。"""
+    if _store is None:
+        raise VectorStoreNotReady("向量库尚未初始化，请先调用 init_vector_store(或等待 /health 就绪)")
+    return _store
+
+
+def init_vector_store(persist_dir: str = None):
+    """初始化向量库（幂等）。传入新 persist_dir 会重新加载，模型对象复用。"""
+    global _store, _store_dir
+    persist_dir = persist_dir or os.getenv("KB_DIR", DEFAULT_PERSIST_DIR)
+
+    # 已初始化且目录未变时直接复用，避免重复加载 95MB 模型
+    if _store is not None and _store_dir == persist_dir:
+        return _store
+
     embeddings = HuggingFaceEmbeddings(
-        model_name="C:/Users/Administrator/.cache/huggingface/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2/snapshots/e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
-        model_kwargs={"device": "cpu"}
+        model_name="BAAI/bge-small-zh-v1.5",
+        model_kwargs={"device": "cpu"},
+        normalize_embeddings=True,
+    )
+    vs = Chroma(
+        persist_directory=persist_dir,
+        embedding_function=embeddings,
+        collection_metadata={"hnsw:space": "cosine"},
     )
 
-    if os.path.exists(persist_dir) and os.listdir(persist_dir):
-        vectordb = Chroma(persist_directory=persist_dir, embedding_function=embeddings)
-    else:
-        vectordb = Chroma(persist_directory=persist_dir, embedding_function=embeddings)
-    return vectordb
+    if not _collection_uses_cosine(vs):
+        raise RuntimeError(
+            "现有向量库的度量空间不是 cosine（可能是旧版/其他度量建库）。"
+            f"请删除持久化目录 {persist_dir} 后重建（hnsw:space 只能在首次建库时指定）。"
+        )
+
+    _store = vs
+    _store_dir = persist_dir
+    return _store
 
 
-def add_document(file_path: str, file_type: str):
-    global vectordb
-    if vectordb is None:
-        init_vector_store()
+def reset_store():
+    """清空全局 store 引用（不销毁底层模型对象），测试隔离用。"""
+    global _store, _store_dir
+    _store = None
+    _store_dir = None
+
+
+def _chunk_hash(source: str, idx: int, chunk: str) -> str:
+    """按 (来源 + 序号 + 内容前 60 字) 计算稳定 ID，保证同内容重传幂等。"""
+    key = f"{source}:{idx}:{chunk[:60]}".encode("utf-8")
+    return hashlib.md5(key).hexdigest()
+
+
+def normalize_source(name: str) -> str:
+    """source 的**唯一**归一化入口，避免在调用方/读取方各自推导造成歧义。
+
+    顺序固定：NFC 归一化 → lower → strip。
+      - NFC 不能省：macOS 上传的中文文件名常是 NFD，字节不同会导致按 source 的
+        get(where=) 匹配失败——症状与“临时名当 source”一模一样但更难查。
+      - lower + strip：把 "A.PDF " / "a.pdf" 视为同一文档（同名覆盖语义）。
+    """
+    return unicodedata.normalize("NFC", name).lower().strip()
+
+
+def add_document(file_path: str, file_type: str, source: str):
+    """解析文件并写入向量库，返回 (新增块数, 移除旧块数)。空文档返回 (0, 0)。
+
+    source 为**必填**（调用方必须传规范化的上传文件名，不得隐式用临时路径 basename
+    推导——那是历史 bug 成因；隐含推导只会给“同名覆盖/差集删除/source 溯源”留复发通道）。
+    移出的旧块 = 同一 source 更新时不在本次新 ids 里的旧块（差集删除），
+    供后端响应体展示“已替换同名文档（旧块 M 个已移除）”。
+    """
+    source = normalize_source(source)
+    vs = get_store()
 
     if file_type == "pdf":
-        reader = PdfReader(file_path)
-        text = "\n".join([page.extract_text() for page in reader.pages])
+        # 只捕获“读不了 PDF 内容”的三类业务错误（坏/空/未解密）→ 转 ValueError（/upload 判 422）；
+        # 其余异常（解析器自身 bug、IO 之外的意外）不 catch，让它们继续冒泡为 500，绝不吞 Exception。
+        from pypdf.errors import EmptyFileError, PdfReadError, FileNotDecryptedError
+        try:
+            reader = PdfReader(file_path)
+            # extract_text() 对空页/扫描页可能返回 None，逐页补 or "" 防止崩溃
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+        except (EmptyFileError, PdfReadError, FileNotDecryptedError) as e:
+            raise ValueError(f"PDF 无法解析（空文件/损坏/未解密）：{e}")
     elif file_type == "txt":
         with open(file_path, "r", encoding="utf-8") as f:
             text = f.read()
     else:
         raise ValueError("不支持的文件类型")
 
+    if not text.strip():
+        # 空文档/扫描版 PDF：不调用 add_texts（会报错），返回 (0, 0)
+        return 0, 0
+
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50,
-        separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""]
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
     )
     chunks = splitter.split_text(text)
+    # 过滤空白块（切分可能产生纯空白段落）
+    chunks = [c.strip() for c in chunks if c.strip()]
 
-    ids = [f"{os.path.basename(file_path)}_{i}" for i in range(len(chunks))]
+    # source 已由必填参数传入（在函数头部归一化）；不得再用 basename(file_path) 推导——
+    # 那会把随机临时路径名当成 source，导致“同名覆盖/差集删除/source 溯源”全部失效。
+    # 新块：id 基于 (来源, 序号, 内容前 60 字) 的哈希，内容不变则 id 稳定（同内容重传幂等）
+    metadatas = [{"source": source, "chunk_index": i} for i in range(len(chunks))]
+    ids = [_chunk_hash(source, i, c) for i, c in enumerate(chunks)]
 
-    vectordb.add_texts(chunks, ids=ids)
-    # vectordb.persist()
-    return len(chunks)
+    if not chunks:
+        return 0, 0
+
+    vs.add_texts(chunks, ids=ids, metadatas=metadatas)
+
+    # 差集删除：同一 source 更新时，旧块若不在本次新 ids 里则删除，避免旧内容残留。
+    # 注：langchain_chroma 的 delete 只接受 ids，不接受 where=，所以先 get(where=...) 取旧 ids。
+    existing = vs.get(where={"source": source}, include=[])
+    old_ids = existing.get("ids", []) or []
+    new_ids_set = set(ids)
+    stale = [old for old in old_ids if old not in new_ids_set]
+    if stale:
+        vs.delete(ids=stale)
+
+    return len(chunks), len(stale)
 
 
-def search_relevant_chunks(query: str, k: int = 3):
-    if vectordb is None:
+def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY_THRESHOLD):
+    """返回 (内容, 来源, score) 三元组，score=1-distance，低于阈值过滤。
+
+    用 similarity_search_with_score 取原始 distance（cosine 空间），
+    不依赖 relevance_scores（不同 langchain 版本换算不一致）。
+    """
+    if _store is None:
         return []
-    docs = vectordb.similarity_search(query, k=k)
-    return [doc.page_content for doc in docs]
+    docs = _store.similarity_search_with_score(query, k=k)
+    results = []
+    for doc, distance in docs:
+        score = 1 - distance
+        if score < threshold:
+            continue
+        source = doc.metadata.get("source", "unknown")
+        results.append((doc.page_content, source, score))
+    return results
