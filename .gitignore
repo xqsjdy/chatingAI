@@ -7,3 +7,4 @@ venv/
 .pytest_cache/
 temp.py
 chroma_db/
+uploads

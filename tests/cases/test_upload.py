@@ -46,6 +46,7 @@ def _make_rec_store(seen):
     return _RecStore()
 
 
+@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_txt_normalizes_source_name(client, monkeypatch):
     """[TXT] 命名归一化，不耦 PDF 解析：
@@ -91,6 +92,7 @@ def test_upload_txt_normalizes_source_name(client, monkeypatch):
     assert seen["deletes"] == 0, "首传不应触发 delete"
 
 
+@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_legal_pdf_with_known_text(client, monkeypatch):
     """[合法 PDF] 上传带文字的 PDF：200 + source==规范名 + 切块含已知文本。

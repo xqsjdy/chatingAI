@@ -1,10 +1,14 @@
+import asyncio
 import os
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import shutil
 import tempfile
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, UploadFile, HTTPException
@@ -45,6 +49,13 @@ app.add_middleware(
 )
 
 sessions: Dict[str, List[Dict]] = {}
+
+# 上传异步任务表：task_id -> 任务记录
+TASKS: Dict[str, dict] = {}
+_tasks_lock = asyncio.Lock()
+
+# 上传落盘目录（B1 只落盘+建任务，后台处理 B2 实现）
+UPLOAD_DIR = Path("uploads")
 
 
 # 复用同一个 Session，开启连接池，避免每次请求重新握手
@@ -131,10 +142,32 @@ def reset_store():
     sessions.clear()
 
 
-@app.post("/upload")
-def upload_file(file: UploadFile = File(...)):
+def _ingest_sync(task_id: str, path: str, file_type: str, source: str):
+    """解析 → 切块 → 嵌入 → 入库。B1 把 /upload 里这一段原样搬进来（不改逻辑、不改签名语义），
+    B2 用 asyncio.to_thread 在后台执行。status 维护由调用方（任务管道）负责，本函数不碰任务表。"""
+    added, removed_old = add_document(path, file_type, source=source)
+    if removed_old > 0:
+        tail = f"（已替换同名文档，旧块 {removed_old} 个已移除）"
+    else:
+        tail = ""
+    return {
+        "message": f"成功添加 {added} 个文本块{tail}",
+        "added": added,
+        "removed_old": removed_old,
+        "name": source,
+        "normalized_name": source,
+    }
+
+
+async def _process_task(task_id: str) -> None:
+    # TODO(B2): await asyncio.to_thread(_ingest_sync, task_id, path, file_type, source)
+    pass
+
+
+@app.post("/upload", status_code=202)
+async def upload_file(file: UploadFile = File(...)):
     # 原始上传名 raw（只作展示与判空）；规范名 norm 由 normalize_source 单点派生。
-    # norm 贯穿：suffix 校验与 add_document 的 source 都用**同一个 norm**，
+    # norm 贯穿：suffix 校验与落盘后缀都用**同一个 norm**，
     # 避免 “A.PDF” 与 “a.pdf” 被当成两个文档；file_type 也只从 norm 单次派生。
     raw = file.filename or ""
     if not raw.strip():
@@ -150,39 +183,54 @@ def upload_file(file: UploadFile = File(...)):
     else:
         raise HTTPException(400, "仅支持 .pdf 或 .txt 文件")
 
-    # 随机唯一临时文件名，避免并发/重复上传相互覆盖；suffix 为校验出的白名单后缀。
-    # source 传规范名 norm（不传 raw）：metadata 存身份、响应另给 raw 作展示，
-    # 二者互不复用，避免“文件名被改了”的错觉。add_document 内部再次 normalize 幂等无害，
-    # 可防外部脏值；要消灭的只是“用 basename 猜文档名”的语义推导。
-    temp_path = None
+    # 任务落盘：uploads/{task_id}{后缀}。分块写入（1MB/块），不一次性 read() 进内存。
+    # 必须在 return 之前完成落盘（UploadFile 请求结束即失效，不能放到后台）。
+    task_id = uuid.uuid4().hex
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    dest_path = UPLOAD_DIR / f"{task_id}{suffix}"
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            shutil.copyfileobj(file.file, tmp)
-            temp_path = tmp.name
-
-        added, removed_old = add_document(temp_path, file_type, source=norm)
-    except ValueError as e:
-        # 业务错误（如空 PDF / 扫描版无文本）→ 422，不当作服务器故障
-        raise HTTPException(422, str(e))
+        with dest_path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
     except Exception as e:
-        raise HTTPException(500, f"处理失败: {str(e)}")
-    finally:
-        if temp_path:
-            os.remove(temp_path)
+        raise HTTPException(500, f"落盘失败: {str(e)}")
 
-    # 回应体明确返回“同名覆盖”语义：removed_old>0 时提示已替换同名文档旧块。
-    if removed_old > 0:
-        tail = f"（已替换同名文档，旧块 {removed_old} 个已移除）"
-    else:
-        tail = ""
-    # 原名 raw 是展示、规范名 norm 是身份：两者分开，避免“文件名被改成 norm”的错觉。
+    # 内容为空（0 字节）→ 422（语义不变；B1 不解析内容，只按字节数判空）
+    if dest_path.stat().st_size == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(422, "文件内容不能为空")
+
+    now = datetime.now().isoformat()
+    async with _tasks_lock:
+        TASKS[task_id] = {
+            "task_id": task_id,
+            "status": "pending",
+            "filename": raw,        # 展示用原名（如 "报告.PDF"）
+            "normalized_name": norm,  # 入库身份（如 "报告.pdf"）
+            "created_at": now,
+            "updated_at": now,
+            "error": None,
+        }
+
     return {
-        "message": f"成功添加 {added} 个文本块{tail}",
-        "added": added,
-        "removed_old": removed_old,
-        "name": raw,
+        "task_id": task_id,
+        "status": "pending",
+        "filename": raw,
         "normalized_name": norm,
+        "created_at": now,
     }
+
+
+@app.get("/tasks/{task_id}")
+async def get_task(task_id: str):
+    async with _tasks_lock:
+        task = TASKS.get(task_id)
+    if task is None:
+        raise HTTPException(404, f"未知的 task_id: {task_id}")
+    return task
 
 
 @app.post("/chat")

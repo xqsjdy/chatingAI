@@ -262,6 +262,7 @@ class _Fakestore:
         return len(self._by_source.get(source, {}))
 
 
+@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
     """串联用例 A（首传）：真实路由 + 依赖注入。
@@ -306,6 +307,7 @@ def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
         f"全库不得有 tmp 开头 source（临时名泄漏），实际 {all_srcs!r}"
 
 
+@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     """串联用例 B（反向：只删同名，别误伤其他 source）。
