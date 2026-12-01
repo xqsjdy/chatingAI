@@ -18,7 +18,7 @@
     <div id="chat-box"></div>
     <div style="margin-bottom: 10px;">
     <input type="file" id="fileInput" accept=".pdf,.txt">
-    <button onclick="uploadFile()">上传文档</button>
+    <button id="uploadBtn" onclick="uploadFile()">上传文档</button>
     <span id="uploadStatus" style="margin-left: 10px; font-size: 12px;"></span>
 </div>
     <div id="input-area">
@@ -62,29 +62,77 @@
         document.getElementById("message-input").addEventListener("keypress", function(e) {
             if (e.key === "Enter") sendMessage();
         });
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+
         async function uploadFile() {
-    const fileInput = document.getElementById("fileInput");
-    const file = fileInput.files[0];
-    if (!file) return;
+            const fileInput = document.getElementById("fileInput");
+            const file = fileInput.files[0];
+            if (!file) return;
 
-    const formData = new FormData();
-    formData.append("file", file);
+            const uploadBtn = document.getElementById("uploadBtn");
+            const statusSpan = document.getElementById("uploadStatus");
+            statusSpan.innerText = "上传中...";
+            uploadBtn.disabled = true;
 
-    const statusSpan = document.getElementById("uploadStatus");
-    statusSpan.innerText = "上传中...";
+            try {
+                const formData = new FormData();
+                formData.append("file", file);
+                const response = await fetch("http://localhost:8000/upload", {
+                    method: "POST",
+                    body: formData
+                });
+                const data = await response.json();
+                if (!data.task_id) throw new Error("upload 响应缺少 task_id");
+                await pollTask(data.task_id);
+            } catch (error) {
+                statusSpan.innerText = "上传失败";
+                console.error(error);
+            } finally {
+                uploadBtn.disabled = false;
+            }
+        }
 
-    try {
-        const response = await fetch("http://localhost:8000/upload", {
-            method: "POST",
-            body: formData
-        });
-        const data = await response.json();
-        statusSpan.innerText = data.message || "上传成功";
-    } catch (error) {
-        statusSpan.innerText = "上传失败";
-        console.error(error);
-    }
-}
+        async function pollTask(taskId) {
+            const statusSpan = document.getElementById("uploadStatus");
+            for (let i = 0; i < 120; i++) {
+                await sleep(500);
+                let data;
+                try {
+                    const response = await fetch("http://localhost:8000/tasks/" + taskId);
+                    if (response.status === 404) {
+                        statusSpan.innerText = "任务不存在";
+                        return;
+                    }
+                    data = await response.json();
+                } catch (error) {
+                    continue;
+                }
+                switch (data.status) {
+                    case "pending":
+                        statusSpan.innerText = "排队中";
+                        break;
+                    case "parsing":
+                        statusSpan.innerText = "解析中";
+                        break;
+                    case "chunking":
+                        statusSpan.innerText = "分块中";
+                        break;
+                    case "embedding":
+                        statusSpan.innerText = "向量化中";
+                        break;
+                    case "ready":
+                        statusSpan.innerText = "已入库 " + data.added + " 块";
+                        if (data.removed_old > 0) {
+                            statusSpan.innerText += "（替换旧内容 " + data.removed_old + " 块）";
+                        }
+                        return;
+                    case "failed":
+                        statusSpan.innerText = "处理失败：" + data.error;
+                        return;
+                }
+            }
+            statusSpan.innerText = "处理超时";
+        }
     </script>
 </body>
 </html>
