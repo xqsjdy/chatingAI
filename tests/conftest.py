@@ -64,21 +64,22 @@ def mock_llm(monkeypatch):
 
 
 class _Engine:
-    """把 backend 的网络/模型挂载点全部替换为本地实现：不联网、不触发模型下载。
+    """把 backend 的网络/模型挂载点替换为本地实现（session 级）：不联网、不触发模型下载。
 
-    - init_vector_store → no-op（lifespan 里不会加载 95MB 的 bge 模型）
-    - search_relevant_chunks → 固定返回一条参考
-    - call_llm → 记录每次收到的完整 messages（供断言 system 拼接与截断）
+    仅保留两个「所有用例都不需要真实实现」的挂载：
+      - init_vector_store → no-op（lifespan 里不会加载 95MB 的 bge 模型）
+      - call_llm → 记录每次收到的完整 messages（供断言 system 拼接与截断）
+
+    search_relevant_chunks **不属于这里**：test_low_score_chunk_filtered_by_threshold
+    需要真函数 + 注入 fake collection 来验证阈值过滤，若在 session 级把它换成假函数，
+    该用例走的就是假函数、根本不经过阈值判断。它改由 client fixture 的 function 级
+    patch 提供（见 client），只在用 client 的用例作用域内生效，不污染直接调
+    vector_store.search_relevant_chunks 的用例。
     """
 
     def __init__(self, mp):
         self.calls = []  # 每次 call_llm 收到的完整 messages
-        mp.setattr(backend, "init_vector_store", lambda *a, **k: None)
-        mp.setattr(
-            backend,
-            "search_relevant_chunks",
-            lambda *a, **k: [("检索到的参考内容。", "test_doc.txt", 0.91)],
-        )
+        mp.setattr(vector_store, "init_vector_store", lambda *a, **k: None)
         mp.setattr(backend, "call_llm", self._record_and_reply)
 
     def _record_and_reply(self, messages, **k):
@@ -95,17 +96,28 @@ def engine():
     mp.undo()
 
 
-@pytest.fixture(scope="session")
-def client(engine):
-    """session 级：同一个 TestClient，lifespan 只跑一次（不重复加载模型）。
+@pytest.fixture
+def client(engine, request):
+    """function 级：每个用 client 的用例独立建 TestClient + 独立 search patch。
 
     raise_server_exceptions=False：让 call_llm 异常路径以 HTTP 500 返回（而非由
     starlette 把内部异常抛给测试），使异常回滚用例能断言到真实响应码。
 
-    用例之间通过 backend.reset_store()（清会话）与 engine.calls.clear()（清调用记录）
-    隔离，模型对象不重建。
+    search_relevant_chunks 只在**本用例作用域**内被替换为固定假返回（function 级
+    patch，request.addfinalizer undo）：只有依赖 client 的用例才需要假检索，
+    直接调 vector_store.search_relevant_chunks 的用例（如 test_low_score）不受污染。
+
+    init_vector_store / call_llm 的 no-op 仍由 session 级 engine 提供（所有用例都不需要
+    真实实现）；TestClient 每次重建 lifespan 里 init_vector_store 是 no-op，不加载模型。
     """
     backend.reset_store()
+    mp = pytest.MonkeyPatch()
+    mp.setattr(
+        vector_store,
+        "search_relevant_chunks",
+        lambda *a, **k: [("检索到的参考内容。", "test_doc.txt", 0.91)],
+    )
+    request.addfinalizer(mp.undo)
     with TestClient(backend.app, raise_server_exceptions=False) as c:
         yield c
     backend.reset_store()

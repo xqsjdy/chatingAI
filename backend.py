@@ -17,12 +17,7 @@ from pydantic import BaseModel
 from typing import List, Dict
 import requests
 
-from vector_store import (
-    init_vector_store,
-    add_document,
-    search_relevant_chunks,
-    normalize_source,
-)
+import vector_store
 
 load_dotenv()
 
@@ -35,7 +30,7 @@ ZHIPU_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 启动时初始化向量库（改为懒加载，避免 import 时下载/加载嵌入模型）
-    init_vector_store()
+    vector_store.init_vector_store()
     yield
 
 
@@ -53,6 +48,10 @@ sessions: Dict[str, List[Dict]] = {}
 # 上传异步任务表：task_id -> 任务记录
 TASKS: Dict[str, dict] = {}
 _tasks_lock = asyncio.Lock()
+
+# 正在执行的后台任务强引用集：asyncio 只保留弱引用，不持有的话 task
+# 可能在执行中被 GC 回收，现象是偶发永远停在 pending（最难查的一类 bug）。
+_running: set[asyncio.Task] = set()
 
 # 上传落盘目录（B1 只落盘+建任务，后台处理 B2 实现）
 UPLOAD_DIR = Path("uploads")
@@ -142,26 +141,48 @@ def reset_store():
     sessions.clear()
 
 
-def _ingest_sync(task_id: str, path: str, file_type: str, source: str):
-    """解析 → 切块 → 嵌入 → 入库。B1 把 /upload 里这一段原样搬进来（不改逻辑、不改签名语义），
-    B2 用 asyncio.to_thread 在后台执行。status 维护由调用方（任务管道）负责，本函数不碰任务表。"""
-    added, removed_old = add_document(path, file_type, source=source)
-    if removed_old > 0:
-        tail = f"（已替换同名文档，旧块 {removed_old} 个已移除）"
-    else:
-        tail = ""
-    return {
-        "message": f"成功添加 {added} 个文本块{tail}",
-        "added": added,
-        "removed_old": removed_old,
-        "name": source,
-        "normalized_name": source,
-    }
+
+
+async def _set_status(task_id: str, status: str, **extra) -> None:
+    """统一状态写入口。只在事件循环里调用（await 位置），不在 worker 线程碰任务表。"""
+    async with _tasks_lock:
+        t = TASKS.get(task_id)
+        if t is None:
+            return          # 任务已被清理，静默忽略，不许抛
+        t["status"] = status
+        t.update(extra)
+        t["updated_at"] = datetime.now().isoformat()
+
+
+_PUBLIC_FIELDS = ("task_id", "status", "filename", "normalized_name",
+                  "created_at", "updated_at", "added", "removed_old", "error")
+
+
+def _public_view(task: dict) -> dict:
+    """对外白名单视图：只泄漏公开字段，过滤 path / file_type 等内部键。
+
+    added/removed_old 是 ready 任务的入库结果（供前端按 added 组装展示文案）；
+    message 不进白名单——文案不产出 API，前端要显示自行按 added 拼。
+    """
+    return {k: task[k] for k in _PUBLIC_FIELDS if k in task}
 
 
 async def _process_task(task_id: str) -> None:
-    # TODO(B2): await asyncio.to_thread(_ingest_sync, task_id, path, file_type, source)
-    pass
+    t = TASKS.get(task_id)
+    if t is None:
+        return
+    try:
+        await _set_status(task_id, "parsing")
+        text = await asyncio.to_thread(vector_store.parse_document, t["path"], t["file_type"])
+        await _set_status(task_id, "chunking")
+        chunks = await asyncio.to_thread(vector_store.split_document, text)
+        await _set_status(task_id, "embedding")
+        added, removed_old = await asyncio.to_thread(
+            vector_store.store_chunks, chunks, t["normalized_name"])
+        await _set_status(task_id, "ready", added=added, removed_old=removed_old)
+    except Exception as e:
+        await _set_status(task_id, "failed",
+                          error=f"{type(e).__name__}: {str(e)[:200]}")
 
 
 @app.post("/upload", status_code=202)
@@ -173,7 +194,7 @@ async def upload_file(file: UploadFile = File(...)):
     if not raw.strip():
         raise HTTPException(400, "上传文件名不能为空")
 
-    norm = normalize_source(raw)
+    norm = vector_store.normalize_source(raw)
     if norm.endswith(".pdf"):
         file_type = "pdf"
         suffix = ".pdf"
@@ -208,12 +229,20 @@ async def upload_file(file: UploadFile = File(...)):
         TASKS[task_id] = {
             "task_id": task_id,
             "status": "pending",
-            "filename": raw,        # 展示用原名（如 "报告.PDF"）
+            "filename": raw,          # 展示用原名（如 "报告.PDF"）
             "normalized_name": norm,  # 入库身份（如 "报告.pdf"）
+            "path": str(dest_path),   # 内部字段：落盘文件的绝对路径（对外过滤）
+            "file_type": file_type,   # 内部字段：已校验的类型（对外过滤）
             "created_at": now,
             "updated_at": now,
             "error": None,
         }
+
+    # 在 return 202 之前启动后台处理任务。持有强引用（_running），
+    # 避免 asyncio 弱引用导致 task 在执行中被 GC 回收而永远停在 pending。
+    task = asyncio.create_task(_process_task(task_id))
+    _running.add(task)
+    task.add_done_callback(_running.discard)
 
     return {
         "task_id": task_id,
@@ -230,7 +259,7 @@ async def get_task(task_id: str):
         task = TASKS.get(task_id)
     if task is None:
         raise HTTPException(404, f"未知的 task_id: {task_id}")
-    return task
+    return _public_view(task)
 
 
 @app.post("/chat")
@@ -241,7 +270,7 @@ def chat(req: ChatRequest):
     user_msg = req.message
 
     # search_relevant_chunks 返回 (内容, 来源, score)
-    retrieved = search_relevant_chunks(user_msg, k=3)
+    retrieved = vector_store.search_relevant_chunks(user_msg, k=3)
     sources = [{"source": src, "score": round(score, 4)} for _, src, score in retrieved]
 
     # 检索到的资料按 [编号] (来源) 格式化，便于引用校验

@@ -174,6 +174,7 @@ uvicorn backend:app --reload --port 8000
 pytest -q            # 15 条离线用例，不需要 server
 uvicorn backend:app  # 另开终端启动服务
 pytest -m e2e        # 5 条端到端，需要 server 和真实 key
+python scripts/probe_real.py  # 真实链路冒烟，不 mock，需网络与 HF 缓存
 ```
 
 

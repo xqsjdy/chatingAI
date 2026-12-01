@@ -28,6 +28,27 @@ RAG_LEGAL_PDF = os.path.join(_TESTS_DIR, "test_files", "rag_legal.pdf")
 EMPTY_PDF = os.path.join(_TESTS_DIR, "test_files", "test_doc.pdf")
 
 
+def wait_until_ready(client, task_id, timeout=30.0):
+    """轮询 GET /tasks/{task_id} 直到 status in (ready, failed)。上传由 B 阶段异步处理。"""
+    import time as _time
+
+    started = _time.time()
+    resp = None
+    status = None
+    while _time.time() - started < timeout:
+        resp = client.get(f"/tasks/{task_id}")
+        body = resp.json()
+        status = body.get("status")
+        if status in ("ready", "failed"):
+            break
+        _time.sleep(0.05)
+    if status not in ("ready", "failed"):
+        raise AssertionError(
+            f"wait_until_ready 超时（{timeout}s），最后一次响应: {resp.text if resp is not None else '无响应'}")
+    if status == "failed":
+        raise AssertionError(f"任务失败(failed): {body.get('error')}")
+
+
 def _make_rec_store(seen):
     """极简记录型 store：观察 add_document 写入的 metadata.source 与 delete。"""
     class _RecStore:
@@ -46,7 +67,6 @@ def _make_rec_store(seen):
     return _RecStore()
 
 
-@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_txt_normalizes_source_name(client, monkeypatch):
     """[TXT] 命名归一化，不耦 PDF 解析：
@@ -70,8 +90,11 @@ def test_upload_txt_normalizes_source_name(client, monkeypatch):
                         "这是一段 txt 正文，用于验证命名归一化不依赖 PDF 解析。".encode("utf-8"),
                         "text/plain")},
     )
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 202, resp.text
     body = resp.json()
+    task_id = body["task_id"]
+    wait_until_ready(client, task_id)
+    task = client.get(f"/tasks/{task_id}").json()
 
     assert seen["adds"] >= 1, "add_document 必须真实被 /upload 触发"
 
@@ -83,16 +106,15 @@ def test_upload_txt_normalizes_source_name(client, monkeypatch):
         f"全库不得有 tmp 前缀 source，实际 {seen['sources']!r}"
 
     # 身份/展示分离
-    assert body.get("name") == "报告.TXT", f"name 应为原名 报告.TXT，实际 {body.get('name')!r}"
-    assert body.get("normalized_name") == "报告.txt", \
-        f"normalized_name 应为 报告.txt，实际 {body.get('normalized_name')!r}"
+    assert task["filename"] == "报告.TXT", f"filename 应为原名 报告.TXT，实际 {task['filename']!r}"
+    assert task["normalized_name"] == "报告.txt", \
+        f"normalized_name 应为 报告.txt，实际 {task['normalized_name']!r}"
 
     # 首传：无旧块，不触发 delete
-    assert body.get("removed_old") == 0, f"首传 removed_old 应为 0，实际 {body.get('removed_old')}"
+    assert task["removed_old"] == 0, f"首传 removed_old 应为 0，实际 {task['removed_old']}"
     assert seen["deletes"] == 0, "首传不应触发 delete"
 
 
-@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_legal_pdf_with_known_text(client, monkeypatch):
     """[合法 PDF] 上传带文字的 PDF：200 + source==规范名 + 切块含已知文本。
@@ -116,17 +138,20 @@ def test_upload_legal_pdf_with_known_text(client, monkeypatch):
         "/upload",
         files={"file": ("报告.PDF", pdf_bytes, "application/pdf")},
     )
-    assert resp.status_code == 200, f"合法 PDF 应 200（实际 {resp.status_code}: {resp.text}"
+    assert resp.status_code == 202, f"合法 PDF 应 202（实际 {resp.status_code}: {resp.text}"
     body = resp.json()
+    task_id = body["task_id"]
+    wait_until_ready(client, task_id)
+    task = client.get(f"/tasks/{task_id}").json()
 
     # 归一化身份：source == 报告.pdf
     assert seen["sources"] == {"报告.pdf"}, f"合法 PDF 入库 source 应为 报告.pdf，实际 {seen['sources']!r}"
     assert not any(s.startswith("tmp") for s in seen["sources"]), \
         f"全库不得有 tmp 前缀 source，实际 {seen['sources']!r}"
     # 响应身份/展示分离
-    assert body.get("name") == "报告.PDF", f"name 应为 报告.PDF，实际 {body.get('name')!r}"
-    assert body.get("normalized_name") == "报告.pdf", \
-        f"normalized_name 应为 报告.pdf，实际 {body.get('normalized_name')!r}"
+    assert task["filename"] == "报告.PDF", f"filename 应为 报告.PDF，实际 {task['filename']!r}"
+    assert task["normalized_name"] == "报告.pdf", \
+        f"normalized_name 应为 报告.pdf，实际 {task['normalized_name']!r}"
 
     # 切块含已知文本（PDF 内容真实被解析并入库）
     joined = "\n".join(t for t in seen["last_texts"])

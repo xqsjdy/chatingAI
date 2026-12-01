@@ -18,6 +18,27 @@ import vector_store
 import run_eval  # conftest 已把 eval/ 挂进 sys.path
 
 
+def wait_until_ready(client, task_id, timeout=30.0):
+    """轮询 GET /tasks/{task_id} 直到 status in (ready, failed)。上传由 B 阶段异步处理。"""
+    import time as _time
+
+    started = _time.time()
+    resp = None
+    status = None
+    while _time.time() - started < timeout:
+        resp = client.get(f"/tasks/{task_id}")
+        body = resp.json()
+        status = body.get("status")
+        if status in ("ready", "failed"):
+            break
+        _time.sleep(0.05)
+    if status not in ("ready", "failed"):
+        raise AssertionError(
+            f"wait_until_ready 超时（{timeout}s），最后一次响应: {resp.text if resp is not None else '无响应'}")
+    if status == "failed":
+        raise AssertionError(f"任务失败(failed): {body.get('error')}")
+
+
 @pytest.mark.smoke
 def test_system_contains_retrieved_source(client, engine):
     """检索命中：system 首轮重建时，必须包含 mock 检索回来的资料串 + [编号](来源) 格式。"""
@@ -41,8 +62,8 @@ def test_system_not_found_branch_when_no_retrieval(client, engine, monkeypatch):
     """检索为空：mock search 返回 []，system 必须走“未找到相关资料”分支与措辞。"""
     engine.calls.clear()
     backend.reset_store()
-    # 本轮临时让检索返回空（function 级覆盖，脱离 session 级 engine 的固定返回）
-    monkeypatch.setattr(backend, "search_relevant_chunks", lambda *a, **k: [])
+    # 本轮临时让检索返回空（function 级覆盖，脱离 client/engine 的固定返回）
+    monkeypatch.setattr(vector_store, "search_relevant_chunks", lambda *a, **k: [])
 
     resp = client.post("/chat", json={"session_id": "asm_b", "message": "库里没有的问题"})
     assert resp.status_code == 200, resp.text
@@ -262,7 +283,6 @@ class _Fakestore:
         return len(self._by_source.get(source, {}))
 
 
-@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
     """串联用例 A（首传）：真实路由 + 依赖注入。
@@ -283,18 +303,21 @@ def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
                         "这是一段用于测试上传串联的中文正文，需足够长以便切分。".encode("utf-8"),
                         "text/plain")},
     )
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 202, resp.text
     body = resp.json()
-    assert body["added"] >= 1, f"应至少 1 块，实际 {body['added']}"
-    assert body["removed_old"] == 0, "首传无旧块，removed_old 应为 0"
-    assert "成功添加" in body["message"]
+    task_id = body["task_id"]
+    wait_until_ready(client, task_id)
+    task = client.get(f"/tasks/{task_id}").json()
+    assert task["added"] >= 1, f"应至少 1 块，实际 {task['added']}"
+    assert task["removed_old"] == 0, "首传无旧块，removed_old 应为 0"
+    assert task["added"] >= 1 and task["removed_old"] == 0
 
     # add_document 真实被调用（串联打通），且 metadata.source 纯 basename
     assert fake.add_calls >= 1, "真实 add_document 必须被 /upload 触发"
     src_ids = fake.ids_of("说明文档.txt")
-    assert len(src_ids) == body["added"], "fake 里该 source 的块数应等于响应 added"
+    assert len(src_ids) == task["added"], "fake 里该 source 的块数应等于响应 added"
     # 只断言 source，不测检索质量
-    assert fake.count_of("说明文档.txt") == body["added"]
+    assert fake.count_of("说明文档.txt") == task["added"]
     # 首传空旧 ids -> 不触发 delete
     assert fake.delete_calls == [], "首传不应触发 delete"
 
@@ -307,7 +330,6 @@ def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
         f"全库不得有 tmp 开头 source（临时名泄漏），实际 {all_srcs!r}"
 
 
-@pytest.mark.xfail(strict=True, reason="B1 改为异步，入库在 B2 完成")
 @pytest.mark.smoke
 def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     """串联用例 B（反向：只删同名，别误伤其他 source）。
@@ -327,7 +349,8 @@ def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     # 先传 a（旧）与 b，两 source 都入库
     for fname, data in [("a.txt", a_old), ("b.txt", b_txt)]:
         r = client.post("/upload", files={"file": (fname, data, "text/plain")})
-        assert r.status_code == 200, r.text
+        assert r.status_code == 202, r.text
+        wait_until_ready(client, r.json()["task_id"])
     b_ids_before = fake.ids_of("b.txt")
     assert b_ids_before, "b.txt 应已在库中"
     a_ids_old = fake.ids_of("a.txt")
@@ -336,15 +359,17 @@ def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     a_new = ("doc_a 全新改版后的正文。doc_a 增加了一段此前没有的内容，切块会变。"
              + " 补充尾句防止与旧块哈希重复。").encode("utf-8")
     r = client.post("/upload", files={"file": ("a.txt", a_new, "text/plain")})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text
     body = r.json()
+    wait_until_ready(client, body["task_id"])
+    task = client.get(f"/tasks/{body['task_id']}").json()
 
     # 旧 a 的某些块应被移除（removed_old>0 或至少不残留旧 id）
     a_ids_new = fake.ids_of("a.txt")
     stale_of_a = [i for i in a_ids_old if i not in set(a_ids_new)]
     # 只要新 a 与旧 a 内容不同，必然有旧块不再出现（否则说明没替换）
-    assert body["removed_old"] == len(stale_of_a), \
-        f"removed_old 应等于被删旧块数 {len(stale_of_a)}，实际 {body['removed_old']}"
+    assert task["removed_old"] == len(stale_of_a), \
+        f"removed_old 应等于被删旧块数 {len(stale_of_a)}，实际 {task['removed_old']}"
     # 关键反向断言：b.txt 块数一个不少（名字不同，不得被 a 的上传波及）
     b_ids_after = fake.ids_of("b.txt")
     assert set(b_ids_before) <= set(b_ids_after), "b.txt 不应有任何块被误删"
@@ -357,3 +382,27 @@ def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     assert all_deleted, "更新 a 时应触发 delete（旧 a 块被移除）"
     assert set(all_deleted) <= set(a_ids_old), "delete 只能删 a 的旧块，不能含 b 的任何 id"
     assert not (set(all_deleted) & set(b_ids_before)), "绝不能误删 b 的块"
+
+
+@pytest.mark.smoke
+def test_store_empty_chunks_does_not_delete_existing(monkeypatch):
+    """空块短路：store_chunks([], source) 不得触发差集删除。
+
+    拆分后若短路不在首位，带空 new_ids 走差集删除会把同 source 的
+    全部旧块删掉（数据丢失级回归）。本用例只断言"旧块没被删"这个结果。
+    """
+    fake = _Fakestore()
+    # 预置 source="a.txt" 的 2 个旧块
+    fake.add_texts(
+        ["旧块一的内容", "旧块二的内容"],
+        ids=["old_a1", "old_a2"],
+        metadatas=[{"source": "a.txt"}, {"source": "a.txt"}],
+    )
+    assert fake.count_of("a.txt") == 2, "前置：a.txt 应有 2 个旧块"
+
+    monkeypatch.setattr(vector_store, "_store", fake)
+
+    added, removed = vector_store.store_chunks([], "a.txt")
+
+    assert (added, removed) == (0, 0), f"空块应返回 (0, 0)，实际 ({added}, {removed})"
+    assert fake.count_of("a.txt") == 2, "空块不得删掉既有旧块（a.txt 仍应为 2 块）"

@@ -122,36 +122,41 @@ def normalize_source(name: str) -> str:
     return unicodedata.normalize("NFC", name).lower().strip()
 
 
-def add_document(file_path: str, file_type: str, source: str):
-    """解析文件并写入向量库，返回 (新增块数, 移除旧块数)。空文档返回 (0, 0)。
+def parse_document(path: str, file_type: str) -> str:
+    """解析文件为文本。PDF/TXT 分支解析 + 整篇文本为空的拦截。
 
-    source 为**必填**（调用方必须传规范化的上传文件名，不得隐式用临时路径 basename
-    推导——那是历史 bug 成因；隐含推导只会给“同名覆盖/差集删除/source 溯源”留复发通道）。
-    移出的旧块 = 同一 source 更新时不在本次新 ids 里的旧块（差集删除），
-    供后端响应体展示“已替换同名文档（旧块 M 个已移除）”。
+    异常类型与抛出位置保持原样：PDF 解析失败透传 ValueError（EmptyFileError /
+    PdfReadError 等被原 except 转成 ValueError，不新增包装），file_type 不在白名单
+    抛 ValueError。整篇文本为空时返回 ""（短路，不再走切块/入库，等价于原 (0, 0)
+    拦截的下沉）。
     """
-    source = normalize_source(source)
-    vs = get_store()
-
     if file_type == "pdf":
         # 只捕获“读不了 PDF 内容”的三类业务错误（坏/空/未解密）→ 转 ValueError（/upload 判 422）；
         # 其余异常（解析器自身 bug、IO 之外的意外）不 catch，让它们继续冒泡为 500，绝不吞 Exception。
         from pypdf.errors import EmptyFileError, PdfReadError, FileNotDecryptedError
         try:
-            reader = PdfReader(file_path)
+            reader = PdfReader(path)
             # extract_text() 对空页/扫描页可能返回 None，逐页补 or "" 防止崩溃
             text = "\n".join((page.extract_text() or "") for page in reader.pages)
         except (EmptyFileError, PdfReadError, FileNotDecryptedError) as e:
             raise ValueError(f"PDF 无法解析（空文件/损坏/未解密）：{e}")
     elif file_type == "txt":
-        with open(file_path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             text = f.read()
     else:
         raise ValueError("不支持的文件类型")
 
     if not text.strip():
-        # 空文档/扫描版 PDF：不调用 add_texts（会报错），返回 (0, 0)
-        return 0, 0
+        # 空文档/扫描版 PDF：不调用 add_texts（会报错），返回空串短路径
+        return ""
+
+    return text
+
+
+def split_document(text: str) -> list[str]:
+    """把文本切块并过滤空白块。splitter 构造位置保持原样（chunk_size/overlap 原值）。"""
+    if not text:
+        return []
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -162,14 +167,24 @@ def add_document(file_path: str, file_type: str, source: str):
     # 过滤空白块（切分可能产生纯空白段落）
     chunks = [c.strip() for c in chunks if c.strip()]
 
+    return chunks
+
+
+def store_chunks(chunks: list[str], source: str) -> tuple[int, int]:
+    """入库 + 差集删除，返回 (新增块数, 移除旧块数)。normalize_source 只在函数开头调用。"""
+    # 空块短路必须位于 normalize_source 与任何副作用之前：
+    # 若带着空 new_ids 走差集删除，会删掉同 source 的全部旧块（数据丢失级回归）。
+    if not chunks:
+        return 0, 0
+
+    source = normalize_source(source)
+    vs = get_store()
+
     # source 已由必填参数传入（在函数头部归一化）；不得再用 basename(file_path) 推导——
     # 那会把随机临时路径名当成 source，导致“同名覆盖/差集删除/source 溯源”全部失效。
     # 新块：id 基于 (来源, 序号, 内容前 60 字) 的哈希，内容不变则 id 稳定（同内容重传幂等）
     metadatas = [{"source": source, "chunk_index": i} for i in range(len(chunks))]
     ids = [_chunk_hash(source, i, c) for i, c in enumerate(chunks)]
-
-    if not chunks:
-        return 0, 0
 
     vs.add_texts(chunks, ids=ids, metadatas=metadatas)
 
@@ -183,6 +198,20 @@ def add_document(file_path: str, file_type: str, source: str):
         vs.delete(ids=stale)
 
     return len(chunks), len(stale)
+
+
+def add_document(file_path: str, file_type: str, source: str) -> tuple[int, int]:
+    """解析文件并写入向量库，返回 (新增块数, 移除旧块数)。空文档返回 (0, 0)。
+
+    source 为**必填**（调用方必须传规范化的上传文件名，不得隐式用临时路径 basename
+    推导——那是历史 bug 成因；隐含推导只会给“同名覆盖/差集删除/source 溯源”留复发通道）。
+    移出的旧块 = 同一 source 更新时不在本次新 ids 里的旧块（差集删除），
+    供后端响应体展示“已替换同名文档（旧块 M 个已移除）”。
+    保留下来的原因：不破坏现有调用方（backend、eval/、tests/）。
+    """
+    text = parse_document(file_path, file_type)
+    chunks = split_document(text)
+    return store_chunks(chunks, source)
 
 
 def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY_THRESHOLD):
