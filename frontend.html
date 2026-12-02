@@ -46,15 +46,36 @@
                 body: JSON.stringify({ session_id: sessionId, message: message })
             });
             const data = await response.json();
-            appendMessage("bot", data.reply);
+            appendMessage("bot", data.reply, data.citations);
         }
 
-        function appendMessage(role, text) {
+        function appendMessage(role, text, citations) {
             const chatBox = document.getElementById("chat-box");
             const div = document.createElement("div");
             div.className = role;
             div.innerText = (role === "user" ? "你: " : "AI: ") + text;
             chatBox.appendChild(div);
+
+            // 引用区只渲染在回答气泡下；user 消息跳过；citations 缺失/为空时走无引用提示
+            if (role === "bot") {
+                const ref = document.createElement("div");
+                ref.style.marginTop = "4px";
+                ref.style.fontSize = "12px";
+                if (Array.isArray(citations) && citations.length > 0) {
+                    ref.style.color = "#888";
+                    for (const c of citations) {
+                        const line = document.createElement("div");
+                        line.title = c.snippet || "";
+                        line.innerText = "[" + c.index + "] " + c.filename +
+                            " · 第" + c.chunk_no + "块 · " + c.score.toFixed(2);
+                        ref.appendChild(line);
+                    }
+                } else {
+                    ref.style.color = "#bbb";
+                    ref.innerText = "本回答未引用知识库内容";
+                }
+                chatBox.appendChild(ref);
+            }
             chatBox.scrollTop = chatBox.scrollHeight;
         }
 

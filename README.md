@@ -247,6 +247,7 @@ jmeter -n -t jmeter/chatingAI.jmx -l result.jtl -e -o jmeter/report
 - **更换嵌入模型后必须删除旧的 `chroma_db/` 目录再重建**（否则向量维度不匹配会直接报错）。
 - 若更换 API 提供商，需相应修改 `backend.py` 中的 URL 和请求格式。
 - 启动服务后，Swagger 交互式 API 文档地址为 **`/docs`**（如 http://127.0.0.1:8000/docs）。
+- **已知限制**：`eval/run_eval.py` 当前无法运行——`golden.yaml` 中部分样本缺 `keywords` 字段，`evaluate` 遍历时 `KeyError`。判定方式需改为基于 `gold_span`，待 A 阶段处理。
 
 ## 后续扩展方向
 
