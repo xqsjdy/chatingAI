@@ -78,9 +78,9 @@ def main():
     def s4():
         res = vector_store.search_relevant_chunks(UNIQUE_WORD)
         assert len(res) >= 1, f"应命中至少 1 条，实际 {len(res)}"
-        for content, src, score in res:
-            assert -1 <= score <= 1, f"score 出界: {score}"
-        return [(src, round(score, 4)) for _, src, score in res]
+        for r in res:
+            assert -1 <= r["score"] <= 1, f"score 出界: {r['score']}"
+        return [(r["source"], round(r["score"], 4)) for r in res]
 
     step("4.search_relevant_chunks(唯一关键词)", s4)
 

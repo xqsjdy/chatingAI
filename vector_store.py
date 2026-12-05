@@ -215,19 +215,43 @@ def add_document(file_path: str, file_type: str, source: str) -> tuple[int, int]
 
 
 def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY_THRESHOLD):
-    """返回 (内容, 来源, score) 三元组，score=1-distance，低于阈值过滤。
+    """返回 list[dict]，每项四字段 {content, source, chunk_no, score}，score=1-distance，低于阈值过滤。
 
+    chunk_no = metadata["chunk_index"] + 1（库里 0 起，用户看到"第 N 块"从 1 起）。
+    用下标取，不给默认值：老块缺 chunk_index 无法溯源，默认值会让所有老块
+    都显示"第 1 块"，全是错的还不报错。缺键直接抛错，提示删库重建。
     用 similarity_search_with_score 取原始 distance（cosine 空间），
     不依赖 relevance_scores（不同 langchain 版本换算不一致）。
+
+    候选宽度：向量检索取 rerank.RERANK_CANDIDATES(30) 再交给 rerank 取 top_n=k。
+    30 是本集 gold 最大 rank=20 之上留的延迟余量（不是给分数留的）：
+    候选宽度只买"重排器能看到正确答案的机会"，分数排序完全交给重排器。
+    RERANK_DISABLED=1 时 rerank 恒等（原序截断 top_n），CI/测试用，不加载模型。
+    候选为空时直接返回空列表，不进重排器。
     """
     if _store is None:
         return []
-    docs = _store.similarity_search_with_score(query, k=k)
+    # 候选集固定取 rerank.RERANK_CANDIDATES，不再由 k 决定候选宽度；
+    # k 只决定最终 return 的 top_n。
+    import rerank
+
+    docs = _store.similarity_search_with_score(query, k=rerank.RERANK_CANDIDATES)
     results = []
     for doc, distance in docs:
         score = 1 - distance
         if score < threshold:
             continue
-        source = doc.metadata.get("source", "unknown")
-        results.append((doc.page_content, source, score))
-    return results
+        try:
+            chunk_no = doc.metadata["chunk_index"] + 1
+        except KeyError:
+            raise RuntimeError(
+                "库内块缺少 chunk_index，无法生成引用，请删除 chroma_db 后重新入库")
+        results.append({
+            "content": doc.page_content,
+            "source": doc.metadata.get("source", "unknown"),
+            "chunk_no": chunk_no,
+            "score": score,
+        })
+    if not results:
+        return []
+    return rerank.rerank(query, results, top_n=k)

@@ -28,9 +28,13 @@ RAG 评测脚本：基于 eval/golden.yaml 金标集评估检索质量。
   python eval/run_eval.py --k 5 --kb <dir>       # 自定义 k 与向量库目录
 """
 import argparse
+import gc
 import math
 import os
+import shutil
+import statistics
 import sys
+import tempfile
 import yaml
 
 # 确保可从项目根目录导入 vector_store
@@ -103,16 +107,13 @@ def load_vector_store(kb_dir: str = None):
     return vector_store.init_vector_store(kb_dir)
 
 
-def hit_rate_at_k(retrieved, keywords, k):
-    """确定性判定：任一检索结果的内容/来源里出现金标关键词即命中。
+def is_hit(retrieved, gold_span):
+    """确定性判定：任一检索结果的内容里出现完整金标句即命中。
 
-    这是门禁层唯一可用的确定性断言（gold 是否召回）。
+    gold_span 在 validate_golden 已保证可于 eval/corpus 回溯；这里判断该事实
+    是否真的被某块召回（字符级包含），比关键词子串更钉死"gold 是否召回"。
     """
-    for content, source, score in retrieved:
-        joined = (content + " " + str(source)).lower()
-        if any(kw.lower() in joined for kw in keywords):
-            return True
-    return False
+    return any(gold_span in r["content"] for r in retrieved)
 
 
 def wilson_interval(success, n, z=1.96):
@@ -132,33 +133,69 @@ def wilson_interval(success, n, z=1.96):
     return lo, hi
 
 
-def in_scope_keywords(in_scope):
-    """聚合所有范围内题目关键词，用于判定超纲题是否误命中。"""
-    kws = []
-    for q in in_scope:
-        kws.extend(q.get("keywords", []))
-    return list(set(kws))
-
-
 def evaluate(k, threshold, kb_dir, questions):
     """跑单档评测，返回 (hits, n_in, correctly_no_hit, n_oos)。"""
     in_scope = [q for q in questions if not q["out_of_scope"]]
     out_of_scope = [q for q in questions if q["out_of_scope"]]
-    all_kws = in_scope_keywords(in_scope)
 
     hits = 0
     for q in in_scope:
         retrieved = vector_store.search_relevant_chunks(q["question"], k=k, threshold=threshold)
-        if hit_rate_at_k(retrieved, q["keywords"], k):
+        if is_hit(retrieved, q["gold_span"]):
             hits += 1
 
     correctly_no_hit = 0
     for q in out_of_scope:
         retrieved = vector_store.search_relevant_chunks(q["question"], k=k, threshold=threshold)
-        if not hit_rate_at_k(retrieved, all_kws, k):
+        if len(retrieved) == 0:
             correctly_no_hit += 1
 
     return hits, len(in_scope), correctly_no_hit, len(out_of_scope)
+
+
+def build_corpus_kb(kb_dir: str, corpus_dir: str):
+    """把 eval/corpus 下全部 txt 逐个入库到 kb_dir，返回 (总块数, 文档数)。
+
+    只在独立临时库上跑，绝不污染 ./chroma_db（那是 C 阶段 test_doc.txt 验证库）。
+    """
+    vector_store.init_vector_store(kb_dir)
+    total = 0
+    n_docs = 0
+    for fn in sorted(os.listdir(corpus_dir)):
+        if not fn.endswith(".txt"):
+            continue
+        added, _removed = vector_store.add_document(os.path.join(corpus_dir, fn), "txt", fn)
+        total += added
+        n_docs += 1
+    return total, n_docs
+
+
+def collect_metrics(k, threshold, questions) -> dict:
+    """单遍评测：数二（hit@k / 拒答率）+ 数三（top-1 分分布 / 空结果）+ hit@1。"""
+    in_scope = [q for q in questions if not q["out_of_scope"]]
+    out_of_scope = [q for q in questions if q["out_of_scope"]]
+    hits3 = hits1 = empty = correctly_no_hit = 0
+    top1_scores = []
+    for q in in_scope:
+        retrieved = vector_store.search_relevant_chunks(q["question"], k=k, threshold=threshold)
+        if is_hit(retrieved, q["gold_span"]):
+            hits3 += 1
+        if retrieved:
+            top1_scores.append(retrieved[0]["score"])
+            if is_hit(retrieved[:1], q["gold_span"]):
+                hits1 += 1
+        else:
+            empty += 1
+    for q in out_of_scope:
+        retrieved = vector_store.search_relevant_chunks(q["question"], k=k, threshold=threshold)
+        if len(retrieved) == 0:
+            correctly_no_hit += 1
+    return {
+        "hits3": hits3, "n_in": len(in_scope),
+        "hits1": hits1,
+        "correctly_no_hit": correctly_no_hit, "n_oos": len(out_of_scope),
+        "empty": empty, "top1_scores": top1_scores,
+    }
 
 
 def pick_sweep_threshold(rows):
@@ -222,7 +259,8 @@ def main():
                     default=vector_store.SIMILARITY_THRESHOLD,
                     help=("相似度阈值。缺省取 vector_store.SIMILARITY_THRESHOLD="
                           f"{vector_store.SIMILARITY_THRESHOLD}，不另设默认值"))
-    ap.add_argument("--kb", default=os.getenv("KB_DIR", "./chroma_db"), help="向量库目录")
+    ap.add_argument("--kb", default=None,
+                    help="向量库目录（缺省：在临时目录用 eval/corpus 现场建库，跑完删除）")
     ap.add_argument("--sweep", action="store_true", help="网格扫描阈值并输出 report md")
     args = ap.parse_args()
 
@@ -235,40 +273,69 @@ def main():
     corpus_texts = load_corpus_text(corpus_dir)
     validate_golden(questions, corpus_texts, args.golden)
 
+    # 建库：默认不碰 ./chroma_db（C 阶段 test_doc.txt 验证库），在临时目录现场建 corpus 库
+    temp_kb = None
+    if args.kb is None:
+        temp_kb = tempfile.mkdtemp(prefix="eval_kb_")
+        args.kb = temp_kb
+        n_chunks, n_docs = build_corpus_kb(temp_kb, corpus_dir)
+        print(f"数一 库内总块数：{n_docs} 个文档 → {n_chunks} 块（临时目录 {temp_kb}）")
+        if n_chunks != n_docs:
+            print(f"数一 异常：不是\"1 文档 = 1 块\"（{n_chunks} != {n_docs}）。"
+                  f"chunk_size 理解有误，停止评测。")
+            shutil.rmtree(temp_kb, ignore_errors=True)
+            sys.exit(1)
+    else:
+        load_vector_store(args.kb)
+
     in_scope = [q for q in questions if not q["out_of_scope"]]
     out_of_scope = [q for q in questions if q["out_of_scope"]]
 
-    # 阈值来源声明：网格扫描时由脚本显式传每档；单档时声明确凿来源
-    if args.sweep:
-        picked, (n_in, n_oos) = run_sweep(args.k, DEFAULT_SWEEP, args.kb, questions)
-        print(f"网格扫描完成，报告已写入 {SWEEP_PATH}")
-        print(f"范围内样本 {n_in}，超纲 {n_oos}")
-        print(f"按选档规则选出的阈值：{picked:g}（冻结需人工修改 SIMILARITY_THRESHOLD）")
-        return
+    try:
+        # 阈值来源声明：网格扫描时由脚本显式传每档；单档时声明确凿来源
+        if args.sweep:
+            picked, (n_in, n_oos) = run_sweep(args.k, DEFAULT_SWEEP, args.kb, questions)
+            print(f"网格扫描完成，报告已写入 {SWEEP_PATH}")
+            print(f"范围内样本 {n_in}，超纲 {n_oos}")
+            print(f"按选档规则选出的阈值：{picked:g}（冻结需人工修改 SIMILARITY_THRESHOLD）")
+            return
 
-    threshold = args.threshold
-    threshold_src = (
-        "--threshold 显式传入"
-        if args.threshold != vector_store.SIMILARITY_THRESHOLD
-        else f"默认引用 vector_store.SIMILARITY_THRESHOLD"
-    )
-    print(f"加载金标：共 {len(questions)} 条，范围内 {len(in_scope)} 条，超纲 {len(out_of_scope)} 条")
-    print(f"本次阈值：{threshold:g}（{threshold_src}）")
-    print(f"检索参数：Top-{args.k}，向量库目录 {args.kb}")
+        threshold = args.threshold
+        threshold_src = (
+            "--threshold 显式传入"
+            if args.threshold != vector_store.SIMILARITY_THRESHOLD
+            else f"默认引用 vector_store.SIMILARITY_THRESHOLD"
+        )
+        print(f"加载金标：共 {len(questions)} 条，范围内 {len(in_scope)} 条，超纲 {len(out_of_scope)} 条")
+        print(f"本次阈值：{threshold:g}（{threshold_src}）")
+        print(f"检索参数：Top-{args.k}，向量库目录 {args.kb}")
 
-    load_vector_store(args.kb)
+        m = collect_metrics(args.k, threshold, questions)
+        n_in, n_oos = m["n_in"], m["n_oos"]
+        hr = m["hits3"] / n_in if n_in else 0.0
+        lo, hi = wilson_interval(m["hits3"], n_in)
+        refusal = m["correctly_no_hit"] / n_oos if n_oos else 0.0
+        hr1 = m["hits1"] / n_in if n_in else 0.0
 
-    hits, n_in, correctly_no_hit, n_oos = evaluate(args.k, threshold, args.kb, questions)
-    hr = hits / n_in if n_in else 0.0
-    lo, hi = wilson_interval(hits, n_in)
-    refusal = correctly_no_hit / n_oos if n_oos else 0.0
-
-    print("\n===== 评测结果（比例指标仅作趋势参考，不参与门禁） ====")
-    print(f"Hit Rate@{args.k}（范围内命中）: {hits}/{n_in} = {hr:.2%}")
-    print(f"  Wilson 95% CI: [{lo:.2%}, {hi:.2%}]（样本量 n={n_in}）")
-    print(f"  说明：n={n_in} 下 Wilson 区间已含二项噪声，表观若干 pp 差异在噪声内。")
-    print(f"拒答率（超纲未被误命中）: {correctly_no_hit}/{n_oos} = {refusal:.2%}")
-    print("\n门禁仅由确定性断言（gold 召回与否）在 pytest 侧保证；本脚本不返回失败。")
+        print("\n===== 单档评测（比例指标仅作趋势参考，不参与门禁） =====")
+        print(f"数二 Hit Rate@{args.k}（范围内命中）: {m['hits3']}/{n_in} = {hr:.2%}")
+        print(f"  Wilson 95% CI: [{lo:.2%}, {hi:.2%}]（样本量 n={n_in}）")
+        print(f"数二 拒答率（超纲未召回任何块）: {m['correctly_no_hit']}/{n_oos} = {refusal:.2%}")
+        if m["top1_scores"]:
+            s = sorted(m["top1_scores"])
+            print(f"数三 top-1 score 分布（n={len(s)}）：min={s[0]:.4f} "
+                  f"median={statistics.median(s):.4f} max={s[-1]:.4f}")
+        print(f"数三 空结果条数（被阈值 {threshold:g} 过滤光）: {m['empty']}/{n_in}")
+        print(f"对比 hit@1（k 从 {args.k} 改 1）: {m['hits1']}/{n_in} = {hr1:.2%}"
+              f"（相对 hit@{args.k} 掉 {(hr - hr1):.2%}）")
+        print("\n门禁仅由确定性断言（gold 召回与否）在 pytest 侧保证；本脚本不返回失败。")
+    finally:
+        if temp_kb is not None:
+            vector_store.reset_store()
+            gc.collect()
+            shutil.rmtree(temp_kb, ignore_errors=True)
+            if os.path.isdir(temp_kb):
+                print(f"警告：临时库目录未完全删除（可能被文件锁占用）：{temp_kb}")
 
 
 if __name__ == "__main__":

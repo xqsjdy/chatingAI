@@ -45,6 +45,10 @@ jobs:
       #   若在这里用 "... or eval_retrieval" 跑的是空集——假门禁比没有更危险，故先从
       #   PR 主流程摘除；等 A 阶段真评测用例（golden 召回确定性断言）落地后再接入。
       - name: Smoke + regression (offline, deterministic gate)
+        env:
+          # 重排层恒等开关：CI 不加载 / 不下载 bge-reranker（1.1GB），也不掺模型。
+          # 真实重排只在本机手动跑，不进 CI。详见 rerank.py 的 RERANK_DISABLED。
+          RERANK_DISABLED: "1"
         run: pytest -m "smoke or regression" -v --tb=short
 
   # ---------- nightly：真 LLM 生成侧评测（secret 缺失 skip，不 fail） ----------

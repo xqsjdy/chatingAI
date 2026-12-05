@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import shutil
@@ -262,6 +263,39 @@ async def get_task(task_id: str):
     return _public_view(task)
 
 
+_CITATION_RE = re.compile(r"[\[【]\s*(\d+)\s*[\]】]")
+
+
+def parse_citation_indices(answer: str, max_index: int) -> list[int]:
+    """从回答里抠出所有 [n] / 【n】 编号，丢弃 <1 或 >max_index 的，去重，按升序返回。"""
+    indices = []
+    for m in _CITATION_RE.finditer(answer):
+        n = int(m.group(1))
+        if 1 <= n <= max_index:
+            indices.append(n)
+    return sorted(set(indices))
+
+
+def build_citations(answer: str, retrieved: list[dict]) -> list[dict]:
+    """把回答里标的编号映射成引用列表；retrieved 为空直接返回 []。"""
+    if not retrieved:
+        return []
+    indices = parse_citation_indices(answer, max_index=len(retrieved))
+    citations = []
+    for n in indices:
+        r = retrieved[n - 1]
+        content = r["content"]
+        snippet = content[:120] + ("…" if len(content) > 120 else "")
+        citations.append({
+            "index": n,
+            "filename": r["source"],
+            "chunk_no": r["chunk_no"],
+            "score": round(r["score"], 4),
+            "snippet": snippet,
+        })
+    return citations
+
+
 @app.post("/chat")
 def chat(req: ChatRequest):
     if not req.message.strip():
@@ -269,14 +303,13 @@ def chat(req: ChatRequest):
     session_id = req.session_id
     user_msg = req.message
 
-    # search_relevant_chunks 返回 (内容, 来源, score)
+    # search_relevant_chunks 返回 list[dict]，字段 {content, source, chunk_no, score}
     retrieved = vector_store.search_relevant_chunks(user_msg, k=3)
-    sources = [{"source": src, "score": round(score, 4)} for _, src, score in retrieved]
 
     # 检索到的资料按 [编号] (来源) 格式化，便于引用校验
     numbered_blocks = []
-    for i, (content, src, _score) in enumerate(retrieved, start=1):
-        numbered_blocks.append(f"[{i}] ({src})\n{content}")
+    for i, r in enumerate(retrieved, start=1):
+        numbered_blocks.append(f"[{i}] ({r['source']})\n{r['content']}")
     context = "\n\n".join(numbered_blocks) if numbered_blocks else ""
 
     # system 每轮重建：含本轮检索结果；只存 user/assistant 的历史保持干净，
@@ -285,6 +318,9 @@ def chat(req: ChatRequest):
         system_prompt = (
             "你是一个友好的AI助手，用中文回复。\n\n"
             "只依据下面的【参考资料】作答，每项资料前有 [编号] 与 (来源)。\n"
+            "引用规则：每一句用到了资料的陈述，在句末标出对应编号，如 [1]；"
+            "用到多条就写 [1][2]；不要写成 [1,2] 或 [1-3]，只能一个编号一个方括号；"
+            "只能使用【参考资料】里出现过的编号，不许编造。\n"
             f"【参考资料】\n{context}\n\n"
             "如果参考资料未包含相关内容，必须明确说明未在知识库中找到，不得编造。"
         )
@@ -313,4 +349,4 @@ def chat(req: ChatRequest):
         raise
 
     hist.append({"role": "assistant", "content": reply})
-    return {"reply": reply, "sources": sources}
+    return {"reply": reply, "citations": build_citations(reply, retrieved)}

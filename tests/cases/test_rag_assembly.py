@@ -88,21 +88,25 @@ def test_low_score_chunk_filtered_by_threshold(monkeypatch):
             # (Document, distance) 形态；cosine 空间 distance∈[0,2]，score=1-distance
             from langchain_core.documents import Document
             return [
-                (Document(page_content="高分段 命中内容", metadata={"source": "a.txt"}), 0.2),
-                (Document(page_content="低分段 内容", metadata={"source": "b.txt"}), 0.9),
+                (Document(page_content="高分段 命中内容",
+                          metadata={"source": "a.txt", "chunk_index": 0}), 0.2),
+                (Document(page_content="低分段 内容",
+                          metadata={"source": "b.txt", "chunk_index": 1}), 0.9),
             ]
 
     monkeypatch.setattr(vector_store, "_store", FakeCollection())
     res = vector_store.search_relevant_chunks("查询", k=3, threshold=0.5)
 
     # distance 0.2 -> score 0.8 >= 0.5 命中高分项
-    scores = [s for _, _, s in res]
+    scores = [r["score"] for r in res]
     assert len(res) == 1, f"应只剩高分项，实际 {len(res)} 条"
-    assert res[0][0] == "高分段 命中内容"
-    assert res[0][2] >= 0.5, f"高分项 score 应 >= 阈值，实际 {res[0][2]:.3f}"
+    assert res[0]["content"] == "高分段 命中内容"
+    assert res[0]["score"] >= 0.5, f"高分项 score 应 >= 阈值，实际 {res[0]['score']:.3f}"
     assert all(s >= 0.5 for s in scores), "所有返回项 score 必须 >= 阈值"
+    # chunk_index 0 起 -> chunk_no 从 1 起
+    assert res[0]["chunk_no"] == 1, f"chunk_no 应从 1 起，实际 {res[0]['chunk_no']}"
     # 低分（distance 0.9 -> score 0.1）必须被过滤
-    assert "低分段" not in [r[0] for r in res], "低分块应被阈值过滤"
+    assert "低分段" not in [r["content"] for r in res], "低分块应被阈值过滤"
 
 
 @pytest.mark.smoke
