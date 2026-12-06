@@ -98,8 +98,11 @@ def main():
             k, threshold, kb_dir, questions)
         print(f"\n本次口径：k={k} threshold={threshold:g}（= vector_store.SIMILARITY_THRESHOLD）")
         print(f"数二 hit@{k}（answerable 侧）：{hits3}/{n_in} = {hits3 / n_in:.2%}")
-        print(f"数二 拒答率（OOS 未召回任何块）：{correctly_no_hit}/{n_oos}"
-              f" = {correctly_no_hit / n_oos:.2%}")
+        if n_oos:
+            print(f"数二 拒答率（OOS 未召回任何块）：{correctly_no_hit}/{n_oos}"
+                  f" = {correctly_no_hit / n_oos:.2%}")
+        else:
+            print("数二 拒答率：N/A（本集无 OOS，分母为 0）")
 
         # 数三 / 数四明细：逐条检索，复用 is_hit
         in_scope = [q for q in questions if not q["out_of_scope"]]
