@@ -111,6 +111,38 @@ def main():
             hit_chunk_no = {s + 1 for s in hit_seqs if isinstance(s, int)}
             got = {r["chunk_no"] for r in ret}
             print(f"\n  gold 所在 chunk_no={sorted(hit_chunk_no)}，top3 命中={bool(hit_chunk_no & got)}")
+
+            # ---------- 诊断三：gold 在向量层的 rank（不含 rerank） ----------
+            print("\n[诊断三] gold 在纯向量 top-50 里的排名（rerank 候选池上限 = "
+                  f"{getattr(__import__('rerank'), 'RERANK_CANDIDATES', '?')}）：")
+            gold_seq = hit_seqs
+            for gold_i in sorted(gold_seq):
+                pairs = vector_store.get_store().similarity_search_with_score(
+                    q["question"], k=50)
+                rank = None
+                seen = []
+                for r_i, (doc, dist) in enumerate(pairs, 1):
+                    ci = (doc.metadata or {}).get("chunk_index")
+                    seen.append((r_i, ci, 1 - dist))
+                    if ci == gold_i and rank is None:
+                        rank = r_i
+                if rank is None:
+                    print(f"  seq={gold_i}（chunk_no={gold_i + 1}）：不在向量 top-50 内 —— 向量层就没召回")
+                else:
+                    cap = getattr(__import__('rerank'), 'RERANK_CANDIDATES', None)
+                    vec_score = [x[2] for x in seen if x[1] == gold_i][0]
+                    print(f"  seq={gold_i}（chunk_no={gold_i + 1}）：rank={rank}/50，"
+                          f"向量分={vec_score:.4f}")
+                    if cap and rank > cap:
+                        print(f"  → rank {rank} > 候选池 {cap}：reranker 根本没看到它，"
+                              f"属候选池截断，不是重排选错")
+                    else:
+                        print(f"  → rank {rank} <= 候选池 {cap}：reranker 见过它但没抬进 top3，"
+                              f"属重排被兄弟条款干扰")
+                print("  向量 top5：")
+                for r_i, ci, sc in seen[:5]:
+                    mark = " <- gold" if ci == gold_i else ""
+                    print(f"    rank{r_i} seq={ci} score={sc:.4f}{mark}")
     finally:
         vector_store.reset_store()
         gc.collect()
