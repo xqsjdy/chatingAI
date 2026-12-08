@@ -75,7 +75,7 @@ class ChatRequest(BaseModel):
 def _start_of_last_user_window(hist: list, max_turns: int) -> int:
     """返回应截取的起点索引：从最后一个 user（= 当前问题）往前数 max_turns 个
     user 的起点。hist 只含 user/assistant（不含 system）。"""
-    start = 0
+    start = None
     user_count = 0
     for i in range(len(hist) - 1, -1, -1):
         if hist[i]["role"] == "user":
@@ -83,6 +83,12 @@ def _start_of_last_user_window(hist: list, max_turns: int) -> int:
             if user_count == max_turns:
                 start = i
                 break
+    # 没数够 max_turns 个 user（含开头被 assistant 污染的情况）时，
+    # 起点推进到第一个 user 上：落点必须是 user，不能是孤立 assistant。
+    if start is None:
+        start = 0
+        while start < len(hist) and hist[start]["role"] != "user":
+            start += 1
     return start
 
 
