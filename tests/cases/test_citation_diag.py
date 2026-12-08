@@ -270,3 +270,51 @@ def test_mismatched_bracket_not_a_citation():
     """左括号 [ 配右括号 】，错配 → 不算引用。"""
     indices, diag = parse_citations("[1】。", 3)
     assert indices == []
+    assert diag["parsed"] == 0
+
+
+# ---- 需求（本轮）：wide_range 之后用 continue 而非 return，混合块后续 effective 编号仍处理 ----
+
+def test_wide_range_continue_keeps_trailing_valid():
+    """[1-99,2] max=3：[1-99] 荒谬跨度进 wide_range，但后面的 2 必须仍被处理。
+    若改回 return，2 会被吞 → 本条必红。"""
+    indices, diag = parse_citations("[1-99,2]a", 3)
+    assert indices == [2]
+    assert diag["parsed"] == 1
+    assert diag["out_of_range"] == []
+    assert any(u["kind"] == "wide_range" for u in diag["unparsed"])
+
+
+# ---- 需求（本轮）：capsys 验证日志截断只发生在 print，不污染返回值 ----
+
+_ANSWER_12_OOR = (
+    "[11][12][13][14][15][16][17][18][19][20][21][22]"
+)
+
+_RETRIEVED_3 = [
+    {"content": "甲" * 50, "source": "a.txt", "chunk_no": 1, "score": 0.9},
+    {"content": "乙" * 50, "source": "b.txt", "chunk_no": 2, "score": 0.8},
+    {"content": "丙" * 50, "source": "c.txt", "chunk_no": 3, "score": 0.7},
+]
+
+
+def test_log_truncation_only_in_print_not_in_return(monkeypatch, capsys):
+    """
+    12 个越界编号：print 只打前 10 个 + 截断标记，但返回体里 out_of_range 必须完整 12 个。
+    参照 test_chat_context.py 的 mock 方式，不调真实模型、不起服务。
+    """
+    backend.sessions.clear()
+    monkeypatch.setattr(backend, "call_llm", lambda msgs: _ANSWER_12_OOR)
+    monkeypatch.setattr(
+        backend.vector_store, "search_relevant_chunks",
+        lambda q, k=3: list(_RETRIEVED_3))
+
+    resp = backend.chat(backend.ChatRequest(session_id="s1", message="问题"))
+    captured = capsys.readouterr().out
+
+    # 断言 1：stdout 出现截断标记（形如 "(共12"）
+    assert "(共12" in captured
+    # 断言 2：第 11 个编号 21 没被打印出来 → 是真截断，不是全打印再补尾巴
+    assert "21" not in captured.split("out_of_range=[")[1]
+    # 断言 3：返回体 out_of_range 是完整 12 个 → 截断没污染返回值
+    assert resp["citation_diag"]["out_of_range"] == [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]

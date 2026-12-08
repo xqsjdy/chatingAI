@@ -479,8 +479,20 @@ def chat(req: ChatRequest):
     indices, diag = parse_citations(reply, max_index=len(retrieved))
     citations = build_citations(reply, retrieved, indices)
     # 诊断日志：out_of_range 或 unparsed 非空时打一行，两者都空不打。
+    # 截断只作用于 print：列表只打前 10 项，超出加 (共N个)/(共N条)；
+    # diag 数据本身不动，citation_diag 返回值保持完整。
     if diag["out_of_range"] or diag["unparsed"]:
-        oor = ",".join(str(n) for n in diag["out_of_range"])
-        unparsed = ",".join(f"{u['kind']}:{u['raw']}" for u in diag["unparsed"])
+        oor_items = list(diag["out_of_range"])
+        oor_head = ",".join(str(n) for n in oor_items[:10])
+        if len(oor_items) > 10:
+            oor = f"{oor_head} ...(共{len(oor_items)}个)"
+        else:
+            oor = oor_head
+        up_items = list(diag["unparsed"])
+        up_head = ",".join(f"{u['kind']}:{u['raw']}" for u in up_items[:10])
+        if len(up_items) > 10:
+            unparsed = f"{up_head} ...(共{len(up_items)}条)"
+        else:
+            unparsed = up_head
         print(f"[citation_diag] out_of_range=[{oor}] unparsed=[{unparsed}]")
     return {"reply": reply, "citations": citations, "citation_diag": diag}
