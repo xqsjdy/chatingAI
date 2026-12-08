@@ -30,3 +30,20 @@ def test_filename_kept():
 def test_chunk_no_kept():
     """块号 c.chunk_no 仍在。"""
     assert "c.chunk_no" in _html_text()
+
+
+# ---- 前端展示总耗时：只展示 total，引用卡片区不允许透出诊断量 ----
+
+def test_total_ms_displayed_in_html():
+    """T1：页面里有 timing.total_ms 的读取/拼接。"""
+    assert "timing.total_ms" in _html_text()
+
+
+def test_total_cost_label_present():
+    """T2：展示文案 “用时”。"""
+    assert "用时" in _html_text()
+
+
+def test_timing_passed_into_render():
+    """T3：appendMessage 收到 data.timing，证明响应里的 timing 传进了渲染函数。"""
+    assert "data.timing" in _html_text()
