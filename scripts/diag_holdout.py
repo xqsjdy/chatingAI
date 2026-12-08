@@ -1,13 +1,3 @@
-"""诊断单条失败样本：gold_span 是否存在于库内某一块，以及检索 top3 是什么。
-
-用法：
-  python scripts/diag_holdout.py --id 6
-  python scripts/diag_holdout.py --id 6 --golden eval/golden_holdout.yaml
-
-判定口径：
-  gold 命中 0 块  -> 度量失效（gold_span 跨了切块边界，任何检索都不可能命中）
-  gold 命中 >=1 块但不在 top3 -> 真召回失败
-"""
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -152,4 +142,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-#（注：内容由AI生成）
