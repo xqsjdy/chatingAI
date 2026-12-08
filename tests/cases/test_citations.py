@@ -47,6 +47,16 @@ def test_empty_string_returns_empty():
     assert parse_citation_indices("", 3) == []
 
 
+def test_comma_list_parsed():
+    # 新解析器支持 [1,2]，旧入口也应采纳（向后兼容增强，语义：均有效且升序）
+    assert parse_citation_indices("用到[1,2]。", 3) == [1, 2]
+
+
+def test_out_of_range_dedup_asc():
+    # 越界编号去重升序（防回归项 2）
+    assert parse_citation_indices("[99][0][99][1]。", 3) == [1]
+
+
 # ---- build_citations ----
 
 def test_build_citations_snippet_truncation():

@@ -263,27 +263,154 @@ async def get_task(task_id: str):
     return _public_view(task)
 
 
-_CITATION_RE = re.compile(r"[\[【]\s*(\d+)\s*[\]】]")
+CITATION_INDEX_BASE = 1
+
+# 范围跨度判据：跨度超过这个上限才认为是“荒谬跨度”（模型笔误），整段丢并记 wide_range。
+# 不能用 max_index（检索块数）去卡跨度——k=3 但只检索到 2 块时 [1-3] 的 1、2 都有效，
+# 只有上界越界；用 max_index 判会把整段误杀成空。
+# 放宽后也不能“什么都展开”：[1-99] 这种偏差几十的仍整段丢。
+_RANGE_SPAN_CAP = 50
+
+
+# 块扫描：找出所有 [ ... ]、【 ... 】、［ ... ］，捕获括号内文本 body。
+# 左右括号一一配对（[ 对 ]、【 对 】、［ 对 ］），[1】 这种错配不算引用。
+# 非贪婪 + 到首个闭合括号为止，避免 [1][2] 被吞成一个块。
+_CITATION_BLOCK_RE = re.compile(
+    r"\[([^\[\]]*)\]"
+    r"|【([^【】]*)】"
+    r"|［([^［］]*)］"
+)
+
+
+# 圈码 ①-⑳（U+2460-U+2473）
+_CIRCLED_RE = re.compile(r"[\N{CIRCLED DIGIT ONE}-\N{CIRCLED NUMBER TWENTY}]")
+
+
+# 全角数字与全角/变体分隔符统一到半角，便于语法判定。
+_FULLWIDTH_MAP = {
+    # 全角数字 ０-９ → 0-9
+    **{chr(0xFF10 + i): str(i) for i in range(10)},
+    # 全角点号 / 逗号 / 顿号 / 中黑 → , 或 .
+    "．": ".",
+    "，": ",",
+    "、": ",",
+    "・": ",",
+    # 全角连字符、减号、em 破折号 → -
+    "－": "-",
+    "−": "-",
+    "—": "-",
+}
+_FULLWIDTH_TRANS = str.maketrans(_FULLWIDTH_MAP)
+
+
+def _parse_one_block(body: str, max_index: int, indices: list, diag: dict):
+    """
+    处理一个 [body] / 【body】 块（body 已归一化）。
+    语法判定顺序不可颠倒：圈码 → labelled → bad_range → 完全忽略；
+    之后对每个元素逐个判定（不是整块判定）。
+    """
+    # 1) 含圈码 ①-⑳ → circled
+    if _CIRCLED_RE.search(body):
+        _add_unparsed(diag, "circled", body)
+        return
+
+    has_digit = any(ch.isdigit() for ch in body)
+    # 2) 含字母/汉字 且 含数字 → labelled（如 [ref 1]、[资料1]）
+    if has_digit and any(ch.isalpha() for ch in body):
+        _add_unparsed(diag, "labelled", body)
+        return
+
+    # 3) 不含数字也不含圈码 → 完全忽略，不计数（如 [注]、[说明]）
+    if not has_digit:
+        return
+
+    # 到这里只剩 数字 + 分隔符。结构校验：
+    # 逗号（、与，已归一化为 ,）分隔的每一段必须是「数字」或「数字-数字」，
+    # 否则是非法分隔符 → bad_range（如 [1-]、[-3]、[1--2]）。
+    tokens = [t.strip() for t in body.split(",")]
+    for tok in tokens:
+        if not (re.fullmatch(r"\d+", tok) or re.fullmatch(r"\d+-\d+", tok)):
+            _add_unparsed(diag, "bad_range", body)
+            return
+
+    # 4) 逐个元素判定（不是整块判定）
+    for tok in tokens:
+        if re.fullmatch(r"\d+", tok):
+            n = int(tok)
+            if CITATION_INDEX_BASE <= n <= max_index + (CITATION_INDEX_BASE - 1):
+                indices.append(n)
+            else:
+                diag["out_of_range"].append(n)
+        else:  # 数字-数字 范围
+            a_s, b_s = tok.split("-")
+            a, b = int(a_s), int(b_s)
+            span = b - a + 1
+            if span <= _RANGE_SPAN_CAP:
+                # 跨度在合理范围：展开后逐个编号按 base 判合法/越界
+                for n in range(a, b + 1):
+                    if CITATION_INDEX_BASE <= n <= max_index + (CITATION_INDEX_BASE - 1):
+                        indices.append(n)
+                    else:
+                        diag["out_of_range"].append(n)
+            else:
+                # 跨度超 _RANGE_SPAN_CAP → 荒谬跨度，整段丢，记 wide_range。
+                # 用 continue 而不是 return：块里可能还有 [1-99,2] 的后续 token 要处理。
+                _add_unparsed(diag, "wide_range", body)
+                continue
+
+
+
+def _add_unparsed(diag: dict, kind: str, raw: str):
+    diag["unparsed"].append({"kind": kind, "raw": raw})
+    diag["parse_fail_count"] = len(diag["unparsed"])
+
+
+def parse_citations(answer: str, max_index: int):
+    """
+    扫描回答里的 [ ... ] 与 【 ... 】，解析出有效编号列表，并给出诊断信息。
+
+    返回 (indices: list[int], diag: dict)。
+    diag 结构：
+      parsed: 最终有效编号个数
+      out_of_range: 语法合法但编号不存在（去重升序）
+      unparsed: [{kind, raw}, ...]，kind ∈ 五种
+      parse_fail_count: == len(unparsed)
+    """
+    indices = []
+    diag = {
+        "parsed": 0,
+        "out_of_range": [],
+        "unparsed": [],
+        "parse_fail_count": 0,
+    }
+    for m in _CITATION_BLOCK_RE.finditer(answer):
+        # 三种括号轮流匹配，只有一个 group 非 None
+        body = next(g for g in m.groups() if g is not None).translate(_FULLWIDTH_TRANS)
+        _parse_one_block(body, max_index, indices, diag)
+    indices = sorted(set(indices))
+    diag["out_of_range"] = sorted(set(diag["out_of_range"]))
+    diag["parsed"] = len(indices)
+    return indices, diag
 
 
 def parse_citation_indices(answer: str, max_index: int) -> list[int]:
-    """从回答里抠出所有 [n] / 【n】 编号，丢弃 <1 或 >max_index 的，去重，按升序返回。"""
-    indices = []
-    for m in _CITATION_RE.finditer(answer):
-        n = int(m.group(1))
-        if 1 <= n <= max_index:
-            indices.append(n)
-    return sorted(set(indices))
+    """向后兼容：等价于 parse_citations(answer, max_index)[0]。"""
+    return parse_citations(answer, max_index)[0]
 
 
-def build_citations(answer: str, retrieved: list[dict]) -> list[dict]:
-    """把回答里标的编号映射成引用列表；retrieved 为空直接返回 []。"""
+def build_citations(answer: str, retrieved: list[dict], indices: list[int] | None = None) -> list[dict]:
+    """把回答里标的编号映射成引用列表；retrieved 为空直接返回 []。
+
+    indices 为 None 时内部自己解析；传了则直接用（避免 /chat 重复解析）。
+    """
     if not retrieved:
         return []
-    indices = parse_citation_indices(answer, max_index=len(retrieved))
+    if indices is None:
+        indices = parse_citation_indices(answer, max_index=len(retrieved))
     citations = []
     for n in indices:
-        r = retrieved[n - 1]
+        # n 是 1-base，转 retrieved 下标：n - CITATION_INDEX_BASE
+        r = retrieved[n - CITATION_INDEX_BASE]
         content = r["content"]
         snippet = content[:120] + ("…" if len(content) > 120 else "")
         citations.append({
@@ -349,4 +476,11 @@ def chat(req: ChatRequest):
         raise
 
     hist.append({"role": "assistant", "content": reply})
-    return {"reply": reply, "citations": build_citations(reply, retrieved)}
+    indices, diag = parse_citations(reply, max_index=len(retrieved))
+    citations = build_citations(reply, retrieved, indices)
+    # 诊断日志：out_of_range 或 unparsed 非空时打一行，两者都空不打。
+    if diag["out_of_range"] or diag["unparsed"]:
+        oor = ",".join(str(n) for n in diag["out_of_range"])
+        unparsed = ",".join(f"{u['kind']}:{u['raw']}" for u in diag["unparsed"])
+        print(f"[citation_diag] out_of_range=[{oor}] unparsed=[{unparsed}]")
+    return {"reply": reply, "citations": citations, "citation_diag": diag}
