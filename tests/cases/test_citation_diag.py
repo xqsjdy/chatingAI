@@ -307,7 +307,7 @@ def test_log_truncation_only_in_print_not_in_return(monkeypatch, capsys):
     monkeypatch.setattr(backend, "call_llm", lambda msgs: _ANSWER_12_OOR)
     monkeypatch.setattr(
         backend.vector_store, "search_relevant_chunks",
-        lambda q, k=3: list(_RETRIEVED_3))
+        lambda q, k=3, timing=None: list(_RETRIEVED_3))
 
     resp = backend.chat(backend.ChatRequest(session_id="s1", message="问题"))
     captured = capsys.readouterr().out

@@ -2,6 +2,7 @@ import os
 import json
 import hashlib
 import unicodedata
+import time
 from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
@@ -214,8 +215,13 @@ def add_document(file_path: str, file_type: str, source: str) -> tuple[int, int]
     return store_chunks(chunks, source)
 
 
-def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY_THRESHOLD):
+def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY_THRESHOLD,
+                           timing: dict | None = None):
     """返回 list[dict]，每项四字段 {content, source, chunk_no, score}，score=1-distance，低于阈值过滤。
+
+    timing 为 None 时零成本路径，什么都不写；
+    retrieve_ms = 向量检索（含 query embedding）+ threshold 过滤与组装；
+    rerank_ms = rerank.rerank 前后。early return 不写 timing。
 
     chunk_no = metadata["chunk_index"] + 1（库里 0 起，用户看到"第 N 块"从 1 起）。
     用下标取，不给默认值：老块缺 chunk_index 无法溯源，默认值会让所有老块
@@ -235,7 +241,9 @@ def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY
     # k 只决定最终 return 的 top_n。
     import rerank
 
+    t0 = time.perf_counter()
     docs = _store.similarity_search_with_score(query, k=rerank.RERANK_CANDIDATES)
+    t1 = time.perf_counter()
     results = []
     for doc, distance in docs:
         score = 1 - distance
@@ -254,4 +262,10 @@ def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY
         })
     if not results:
         return []
-    return rerank.rerank(query, results, top_n=k)
+    t2 = time.perf_counter()
+    ranked = rerank.rerank(query, results, top_n=k)
+    t3 = time.perf_counter()
+    if timing is not None:
+        timing["retrieve_ms"] = (t1 - t0) * 1000
+        timing["rerank_ms"] = (t3 - t2) * 1000
+    return ranked

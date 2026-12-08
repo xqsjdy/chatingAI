@@ -433,11 +433,13 @@ def build_citations(answer: str, retrieved: list[dict], indices: list[int] | Non
 def chat(req: ChatRequest):
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="消息不能为空")
+    t_start = time.perf_counter()
     session_id = req.session_id
     user_msg = req.message
+    timing = {}
 
     # search_relevant_chunks 返回 list[dict]，字段 {content, source, chunk_no, score}
-    retrieved = vector_store.search_relevant_chunks(user_msg, k=3)
+    retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
 
     # 检索到的资料按 [编号] (来源) 格式化，便于引用校验
     numbered_blocks = []
@@ -474,14 +476,17 @@ def chat(req: ChatRequest):
     start = _start_of_last_user_window(hist, MAX_TURNS)
     messages_for_llm = [{"role": "system", "content": system_prompt}] + hist[start:]
 
+    t_a = time.perf_counter()
     try:
         reply = call_llm(messages_for_llm)
     except Exception:
         # 回滚刚 append 的当前 user，避免下一轮历史出现两条连续 user
+        # （异常路径不填 llm_ms/total_ms，直接抛给上层）
         hist.pop()
         raise
 
     hist.append({"role": "assistant", "content": reply})
+    t_b = time.perf_counter()
     indices, diag = parse_citations(reply, max_index=len(retrieved))
     citations = build_citations(reply, retrieved, indices)
     # 诊断日志：out_of_range 或 unparsed 非空时打一行，两者都空不打。
@@ -501,4 +506,6 @@ def chat(req: ChatRequest):
         else:
             unparsed = up_head
         print(f"[citation_diag] out_of_range=[{oor}] unparsed=[{unparsed}]")
-    return {"reply": reply, "citations": citations, "citation_diag": diag}
+    timing["llm_ms"] = (t_b - t_a) * 1000
+    timing["total_ms"] = (t_b - t_start) * 1000
+    return {"reply": reply, "citations": citations, "citation_diag": diag, "timing": timing}

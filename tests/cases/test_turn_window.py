@@ -50,7 +50,7 @@ def test_chat_first_message_to_model_is_user(monkeypatch):
     monkeypatch.setattr(backend, "call_llm",
                         lambda msgs: (seen.append(msgs), "回答")[1])
     monkeypatch.setattr(backend.vector_store, "search_relevant_chunks",
-                        lambda q, k=3: [])
+                        lambda q, k=3, timing=None: [])
 
     session_id = "s_a"
     backend.sessions[session_id] = [{"role": "assistant", "content": "污染"}]

@@ -38,7 +38,7 @@ def _run_turns(monkeypatch, n: int, retrieved=None):
     monkeypatch.setattr(backend, "call_llm",
                         lambda msgs: (seen.append(msgs), "回答[1]")[1])
     monkeypatch.setattr(backend.vector_store, "search_relevant_chunks",
-                        lambda q, k=3: list(retrieved if retrieved is not None else CTX))
+                        lambda q, k=3, timing=None: list(retrieved if retrieved is not None else CTX))
     for i in range(1, n + 1):
         backend.chat(backend.ChatRequest(session_id="s1", message=f"问题{i}"))
     return seen
@@ -76,7 +76,7 @@ class TestChatContext:
         assert "第九十二条" in seen[-1][0]["content"]
 
         monkeypatch.setattr(backend.vector_store, "search_relevant_chunks",
-                            lambda q, k=3: list(OTHER))
+                            lambda q, k=3, timing=None: list(OTHER))
         backend.chat(backend.ChatRequest(session_id="s1", message="问题6"))
 
         assert "第一百三十五条" in seen[-1][0]["content"]
