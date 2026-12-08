@@ -1,0 +1,32 @@
+"""静态断言：前端引用卡片文本里不再渲染 score，但 index / filename / chunk_no 必须保留。
+
+只读项目根的 frontend.html，纯文本断言，不执行 JS、不依赖浏览器/服务。
+"""
+from pathlib import Path
+
+# 不硬编码绝对路径：frontend.html 在项目根（本文件在 tests/cases/ 下，上跳两级）
+HTML = Path(__file__).resolve().parents[2] / "frontend.html"
+
+
+def _html_text() -> str:
+    return HTML.read_text(encoding="utf-8")
+
+
+def test_no_score_rendering():
+    """引用卡片不再渲染 c.score（防回退）。"""
+    assert "c.score" not in _html_text()
+
+
+def test_index_kept():
+    """序号 c.index 仍在（防止一刀切把整个引用区删了）。"""
+    assert "c.index" in _html_text()
+
+
+def test_filename_kept():
+    """来源 c.filename 仍在。"""
+    assert "c.filename" in _html_text()
+
+
+def test_chunk_no_kept():
+    """块号 c.chunk_no 仍在。"""
+    assert "c.chunk_no" in _html_text()

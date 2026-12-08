@@ -66,8 +66,7 @@
                     for (const c of citations) {
                         const line = document.createElement("div");
                         line.title = c.snippet || "";
-                        line.innerText = "[" + c.index + "] " + c.filename +
-                            " · 第" + c.chunk_no + "块 · " + c.score.toFixed(2);
+                        line.innerText = "[" + c.index + "] " + c.filename + " · 第" + c.chunk_no + "块";
                         ref.appendChild(line);
                     }
                 } else {
