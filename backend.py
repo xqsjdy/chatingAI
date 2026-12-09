@@ -5,6 +5,7 @@ os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 import shutil
 import tempfile
+import json
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Dict
@@ -141,6 +143,157 @@ def call_llm(messages: List[Dict]) -> str:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+_ZHIPU_HEADERS = {
+    "Authorization": f"Bearer {ZHIPU_API_KEY}",
+    "Content-Type": "application/json",
+}
+
+
+def call_llm_stream(messages: List[Dict], timing: dict | None = None):
+    """同步生成器：把流式响应按 delta.content 逐段 yield。
+
+    连接阶段（post 抛异常 / 非 200）允许重试最多 3 次，失败 raise HTTPException
+    （语义与 call_llm 一致）；拿到 200 后进入吐字阶段，此后不再重试，出错直接抛。
+    """
+    payload = {
+        "model": "glm-4-flash",
+        "messages": messages,
+        "temperature": 0.2,
+        "stream": True,
+    }
+    resp = None
+    for attempt in range(3):
+        try:
+            resp = _http_session.post(
+                ZHIPU_URL, json=payload, headers=_ZHIPU_HEADERS, timeout=(5, 60),
+                stream=True)
+        except requests.Timeout as e:
+            print(f"LLM 流式连接超时: {e}")
+            if attempt == 2:
+                raise HTTPException(status_code=504, detail="模型服务响应超时，请稍后重试")
+            time.sleep(2 * (attempt + 1))
+            continue
+        except requests.RequestException as e:
+            print(f"LLM 流式连接异常: {e}")
+            if attempt == 2:
+                raise HTTPException(status_code=502, detail="模型服务异常，请稍后重试")
+            time.sleep(2 * (attempt + 1))
+            continue
+
+        if resp.status_code == 200:
+            break
+
+        print(f"LLM 流式 API Error (attempt {attempt + 1}): "
+              f"status={resp.status_code}, body={resp.text}")
+        if _retryable(resp.status_code) and attempt < 2:
+            time.sleep(2 * (attempt + 1))
+            continue
+        raise HTTPException(status_code=502, detail="模型服务不可用，请稍后重试")
+
+    if resp is None:
+        raise HTTPException(status_code=502, detail="模型服务不可用，请稍后重试")
+
+    # 拿到 200 后不再重试：逐行解析，出错直接抛
+    for line in resp.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if data == "[DONE]":
+            break
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        delta = obj.get("choices", [{}])[0].get("delta", {}).get("content")
+        if delta:
+            yield delta
+
+
+def _sse(event: str, payload: dict) -> str:
+    """拼一条 SSE 帧：event/data 两行 + 空行。json.dumps 会把 token 里的 \n 转义，单行安全。"""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _chat_stream_gen(req: ChatRequest):
+    """同步生成器：产出 SSE 事件序列，事件顺序见规格。
+
+    delta 逐段吐字 → done（citations/timing/citation_diag）
+    或 error（检索异常 / 流中途异常，均回滚当前 user）。
+    开流时刻用于 first_token_ms；异常回滚与 /chat 语义一致。
+    """
+    t_stream_start = time.perf_counter()
+    session_id = req.session_id
+    user_msg = req.message
+    timing = {}
+
+    # 检索（复用现有 messages 组装 + 窗口起点，与 /chat 同一路径）
+    try:
+        retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
+    except Exception as e:
+        yield _sse("error", {"detail": str(e)})
+        return
+
+    numbered_blocks = []
+    for i, r in enumerate(retrieved, start=1):
+        numbered_blocks.append(f"[{i}] ({r['source']})\n{r['content']}")
+    context = "\n\n".join(numbered_blocks) if numbered_blocks else ""
+
+    if context:
+        system_prompt = (
+            "你是一个友好的AI助手，用中文回复。\n\n"
+            "只依据下面的【参考资料】作答，每项资料前有 [编号] 与 (来源)。\n"
+            "引用规则：每一句用到了资料的陈述，在句末标出对应编号，如 [1]；"
+            "用到多条就写 [1][2]；不要写成 [1,2] 或 [1-3]，只能一个编号一个方括号；"
+            "只能使用【参考资料】里出现过的编号，不许编造。\n"
+            f"【参考资料】\n{context}\n\n"
+            "如果参考资料未包含相关内容，必须明确说明未在知识库中找到，不得编造。"
+        )
+    else:
+        system_prompt = (
+            "你是一个友好的AI助手，用中文回复。\n\n"
+            "本次未检索到相关资料。若无法从已有知识中确认答案，"
+            "必须明确说明未在知识库中找到，不得编造。"
+        )
+
+    hist = sessions.setdefault(session_id, [])
+    hist.append({"role": "user", "content": user_msg})
+    start = _start_of_last_user_window(hist, MAX_TURNS)
+    messages_for_llm = [{"role": "system", "content": system_prompt}] + hist[start:]
+
+    parts = []
+    first_token_ms = None
+    try:
+        for chunk in call_llm_stream(messages_for_llm, timing=timing):
+            if first_token_ms is None:
+                first_token_ms = (time.perf_counter() - t_stream_start) * 1000
+            parts.append(chunk)
+            yield _sse("delta", {"text": chunk})
+    except Exception as e:
+        hist.pop()
+        timing["first_token_ms"] = first_token_ms or 0.0
+        yield _sse("error", {"detail": str(e)})
+        return
+
+    reply = "".join(parts)
+    hist.append({"role": "assistant", "content": reply})
+    t_end = time.perf_counter()
+    timing["first_token_ms"] = first_token_ms or 0.0
+    timing["llm_ms"] = (t_end - t_stream_start) * 1000
+    timing["total_ms"] = (t_end - t_stream_start) * 1000
+    indices, diag = parse_citations(reply, max_index=len(retrieved))
+    citations = build_citations(reply, retrieved, indices)
+    yield _sse("done", {
+        "citations": citations,
+        "timing": timing,
+        "citation_diag": diag,
+    })
+
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest):
+    return StreamingResponse(_chat_stream_gen(req), media_type="text/event-stream")
 
 
 def reset_store():
