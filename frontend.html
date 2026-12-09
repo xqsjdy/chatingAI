@@ -36,53 +36,110 @@
             if (!message) return;
             input.value = "";
 
-            // 显示用户消息
+            // 显示用户消息（沿用现有逻辑）
             appendMessage("user", message);
 
-            // 调用后端 API
-            const response = await fetch("http://localhost:8000/chat", {
+            // 建一个空的 bot 气泡，逐段追加文字
+            const chatBox = document.getElementById("chat-box");
+            const botDiv = document.createElement("div");
+            botDiv.className = "bot";
+            botDiv.innerText = "AI: ";
+            chatBox.appendChild(botDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
+
+            const response = await fetch("http://localhost:8000/chat/stream", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ session_id: sessionId, message: message })
             });
-            const data = await response.json();
-            appendMessage("bot", data.reply, data.citations, data.timing);
+
+            // resp.ok 为 false → 直接显示请求失败，不进流
+            if (!response.ok) {
+                botDiv.innerText = "AI: 请求失败 (HTTP " + response.status + ")";
+                return;
+            }
+
+            // 增量解码：分块边界可能切在多字节字符中间，stream:true 保证不产生乱码
+            const decoder = new TextDecoder("utf-8");
+            const reader = response.body.getReader();
+            let buf = "";
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buf += decoder.decode(value, { stream: true });
+
+                // 事件用双换行分隔，不用单换行
+                let idx;
+                while ((idx = buf.indexOf("\n\n")) !== -1) {
+                    const event = buf.slice(0, idx);
+                    buf = buf.slice(idx + 2);
+                    handleStreamEvent(event, botDiv);
+                }
+            }
+            // 最后一段可能没有结尾空行
+            if (buf.trim()) {
+                handleStreamEvent(buf, botDiv);
+            }
         }
 
-        function appendMessage(role, text, citations, timing) {
+        function handleStreamEvent(event, botDiv) {
+            if (!event.startsWith("event: ")) return;
+            const nl = event.indexOf("\n");
+            const name = event.slice("event: ".length, nl).trim();
+            const dataLine = event.slice(nl + 1);
+            if (!dataLine.startsWith("data: ")) return;
+            const data = JSON.parse(dataLine.slice("data: ".length));
+
+            if (name === "delta") {
+                botDiv.innerText += data.text;
+                botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
+            } else if (name === "done") {
+                // 引用卡片 + 用时只在 done 阶段渲染
+                const ref = document.createElement("div");
+                ref.style.marginTop = "4px";
+                ref.style.fontSize = "12px";
+                renderCitations(ref, data.citations);
+                renderTiming(ref, data.timing);
+                botDiv.parentElement.appendChild(ref);
+                botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
+            } else if (name === "error") {
+                botDiv.innerText += "\n[错误] " + data.detail;
+                botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
+            }
+        }
+
+        function renderCitations(ref, citations) {
+            if (Array.isArray(citations) && citations.length > 0) {
+                ref.style.color = "#888";
+                for (const c of citations) {
+                    const line = document.createElement("div");
+                    line.title = c.snippet || "";
+                    line.innerText = "[" + c.index + "] " + c.filename + " · 第" + c.chunk_no + "块";
+                    ref.appendChild(line);
+                }
+            } else {
+                ref.style.color = "#bbb";
+                ref.innerText = "本回答未引用知识库内容";
+            }
+        }
+
+        function renderTiming(ref, timing) {
+            if (timing && typeof timing.total_ms === "number") {
+                const cost = document.createElement("div");
+                cost.style.color = "#bbb";
+                cost.style.marginTop = "2px";
+                cost.innerText = "用时 " + (timing.total_ms / 1000).toFixed(1) + " 秒";
+                ref.appendChild(cost);
+            }
+        }
+
+        function appendMessage(role, text) {
             const chatBox = document.getElementById("chat-box");
             const div = document.createElement("div");
             div.className = role;
             div.innerText = (role === "user" ? "你: " : "AI: ") + text;
             chatBox.appendChild(div);
-
-            // 引用区只渲染在回答气泡下；user 消息跳过；citations 缺失/为空时走无引用提示
-            if (role === "bot") {
-                const ref = document.createElement("div");
-                ref.style.marginTop = "4px";
-                ref.style.fontSize = "12px";
-                if (Array.isArray(citations) && citations.length > 0) {
-                    ref.style.color = "#888";
-                    for (const c of citations) {
-                        const line = document.createElement("div");
-                        line.title = c.snippet || "";
-                        line.innerText = "[" + c.index + "] " + c.filename + " · 第" + c.chunk_no + "块";
-                        ref.appendChild(line);
-                    }
-                } else {
-                    ref.style.color = "#bbb";
-                    ref.innerText = "本回答未引用知识库内容";
-                }
-                // 只展示总耗时；retrieve/rerank/llm 三段属诊断量，不向前端透出
-                if (timing && typeof timing.total_ms === "number") {
-                    const cost = document.createElement("div");
-                    cost.style.color = "#bbb";
-                    cost.style.marginTop = "2px";
-                    cost.innerText = "用时 " + (timing.total_ms / 1000).toFixed(1) + " 秒";
-                    ref.appendChild(cost);
-                }
-                chatBox.appendChild(ref);
-            }
             chatBox.scrollTop = chatBox.scrollHeight;
         }
 

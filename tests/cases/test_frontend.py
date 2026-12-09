@@ -18,8 +18,8 @@ def test_no_score_rendering():
 
 
 def test_index_kept():
-    """序号 c.index 仍在（防止一刀切把整个引用区删了）。"""
-    assert "c.index" in _html_text()
+    """c.index 只出现一次（引用区三要素只渲染一份，防死分支里重复残留）。"""
+    assert _html_text().count("c.index") == 1
 
 
 def test_filename_kept():
@@ -40,10 +40,22 @@ def test_total_ms_displayed_in_html():
 
 
 def test_total_cost_label_present():
-    """T2：展示文案 “用时”。"""
-    assert "用时" in _html_text()
+    """T2：toFixed(1) 只出现一次（“用时”一位小数只渲染一份，防死分支残留）。"""
+    assert _html_text().count("toFixed(1)") == 1
 
 
 def test_timing_passed_into_render():
     """T3：appendMessage 收到 data.timing，证明响应里的 timing 传进了渲染函数。"""
     assert "data.timing" in _html_text()
+
+
+# ---- 前端切流式：/chat/stream 端点 + 流式读取痕迹 ----
+
+def test_stream_endpoint_in_source():
+    """S1：源码引用 /chat/stream（前端改为打流式端点）。"""
+    assert "/chat/stream" in _html_text()
+
+
+def test_stream_reader_trace():
+    """S2：源码里有流式读取痕迹（getReader 或 ReadableStream，二选一）。"""
+    assert ("getReader" in _html_text()) or ("ReadableStream" in _html_text())
