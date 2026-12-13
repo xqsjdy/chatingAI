@@ -1,18 +1,9 @@
-"""一次性诊断：证明 hit@3 那 4 条失败是"真召回失败"还是"度量失效"。
+# 诊断hit@3 那 4 条失败原因
 
-只在临时库上跑，不改任何检索逻辑 / chunk_size / threshold / vector_store。
-复用 run_eval.build_corpus_kb 建同样的 120 块库，用 langchain Chroma.get()
-只读回全部块做子串查找（不触发写入）。
-
-四项诊断：
-  诊断一：4 条失败（id 2,6,9,16）的 gold_span 在库内 120 块里子串命中几块
-  诊断二：这 4 条的 top3 每块（序号/前40字/score）
-  诊断三：5 条 OOS 的 top1 score + 内容前30字
-  诊断四：库内字符数 < 20 的短尾块全部列出来
-
-运行：python scripts/diag_failures.py
-"""
 import os
+
+from eval import run_eval
+
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 

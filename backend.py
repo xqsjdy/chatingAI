@@ -32,7 +32,7 @@ ZHIPU_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动时初始化向量库（改为懒加载，避免 import 时下载/加载嵌入模型）
+    # 启动时初始化向量库（懒加载，避免 import 时下载/加载嵌入模型）
     vector_store.init_vector_store()
     yield
 
@@ -53,10 +53,9 @@ TASKS: Dict[str, dict] = {}
 _tasks_lock = asyncio.Lock()
 
 # 正在执行的后台任务强引用集：asyncio 只保留弱引用，不持有的话 task
-# 可能在执行中被 GC 回收，现象是偶发永远停在 pending（最难查的一类 bug）。
 _running: set[asyncio.Task] = set()
 
-# 上传落盘目录（B1 只落盘+建任务，后台处理 B2 实现）
+# 上传落盘目录
 UPLOAD_DIR = Path("uploads")
 
 
@@ -228,7 +227,7 @@ def _chat_stream_gen(req: ChatRequest):
     user_msg = req.message
     timing = {}
 
-    # 检索（复用现有 messages 组装 + 窗口起点，与 /chat 同一路径）
+    # 检索
     try:
         retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
     except Exception as e:
@@ -304,11 +303,10 @@ def reset_store():
 
 
 async def _set_status(task_id: str, status: str, **extra) -> None:
-    """统一状态写入口。只在事件循环里调用（await 位置），不在 worker 线程碰任务表。"""
     async with _tasks_lock:
         t = TASKS.get(task_id)
         if t is None:
-            return          # 任务已被清理，静默忽略，不许抛
+            return
         t["status"] = status
         t.update(extra)
         t["updated_at"] = datetime.now().isoformat()
@@ -424,16 +422,11 @@ async def get_task(task_id: str):
 
 CITATION_INDEX_BASE = 1
 
-# 范围跨度判据：跨度超过这个上限才认为是“荒谬跨度”（模型笔误），整段丢并记 wide_range。
-# 不能用 max_index（检索块数）去卡跨度——k=3 但只检索到 2 块时 [1-3] 的 1、2 都有效，
-# 只有上界越界；用 max_index 判会把整段误杀成空。
-# 放宽后也不能“什么都展开”：[1-99] 这种偏差几十的仍整段丢。
+# 范围跨度判据
 _RANGE_SPAN_CAP = 50
 
 
 # 块扫描：找出所有 [ ... ]、【 ... 】、［ ... ］，捕获括号内文本 body。
-# 左右括号一一配对（[ 对 ]、【 对 】、［ 对 ］），[1】 这种错配不算引用。
-# 非贪婪 + 到首个闭合括号为止，避免 [1][2] 被吞成一个块。
 _CITATION_BLOCK_RE = re.compile(
     r"\[([^\[\]]*)\]"
     r"|【([^【】]*)】"
@@ -447,14 +440,11 @@ _CIRCLED_RE = re.compile(r"[\N{CIRCLED DIGIT ONE}-\N{CIRCLED NUMBER TWENTY}]")
 
 # 全角数字与全角/变体分隔符统一到半角，便于语法判定。
 _FULLWIDTH_MAP = {
-    # 全角数字 ０-９ → 0-9
     **{chr(0xFF10 + i): str(i) for i in range(10)},
-    # 全角点号 / 逗号 / 顿号 / 中黑 → , 或 .
     "．": ".",
     "，": ",",
     "、": ",",
     "・": ",",
-    # 全角连字符、减号、em 破折号 → -
     "－": "-",
     "−": "-",
     "—": "-",
@@ -483,16 +473,14 @@ def _parse_one_block(body: str, max_index: int, indices: list, diag: dict):
     if not has_digit:
         return
 
-    # 到这里只剩 数字 + 分隔符。结构校验：
-    # 逗号（、与，已归一化为 ,）分隔的每一段必须是「数字」或「数字-数字」，
-    # 否则是非法分隔符 → bad_range（如 [1-]、[-3]、[1--2]）。
+    # 结构校验：
     tokens = [t.strip() for t in body.split(",")]
     for tok in tokens:
         if not (re.fullmatch(r"\d+", tok) or re.fullmatch(r"\d+-\d+", tok)):
             _add_unparsed(diag, "bad_range", body)
             return
 
-    # 4) 逐个元素判定（不是整块判定）
+    # 4) 逐个元素判定
     for tok in tokens:
         if re.fullmatch(r"\d+", tok):
             n = int(tok)
@@ -513,7 +501,6 @@ def _parse_one_block(body: str, max_index: int, indices: list, diag: dict):
                         diag["out_of_range"].append(n)
             else:
                 # 跨度超 _RANGE_SPAN_CAP → 荒谬跨度，整段丢，记 wide_range。
-                # 用 continue 而不是 return：块里可能还有 [1-99,2] 的后续 token 要处理。
                 _add_unparsed(diag, "wide_range", body)
                 continue
 
@@ -553,15 +540,11 @@ def parse_citations(answer: str, max_index: int):
 
 
 def parse_citation_indices(answer: str, max_index: int) -> list[int]:
-    """向后兼容：等价于 parse_citations(answer, max_index)[0]。"""
     return parse_citations(answer, max_index)[0]
 
 
 def build_citations(answer: str, retrieved: list[dict], indices: list[int] | None = None) -> list[dict]:
-    """把回答里标的编号映射成引用列表；retrieved 为空直接返回 []。
-
-    indices 为 None 时内部自己解析；传了则直接用（避免 /chat 重复解析）。
-    """
+    """把回答里标的编号映射成引用列表；retrieved 为空直接返回 []。    """
     if not retrieved:
         return []
     if indices is None:
@@ -591,7 +574,6 @@ def chat(req: ChatRequest):
     user_msg = req.message
     timing = {}
 
-    # search_relevant_chunks 返回 list[dict]，字段 {content, source, chunk_no, score}
     retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
 
     # 检索到的资料按 [编号] (来源) 格式化，便于引用校验
@@ -601,7 +583,6 @@ def chat(req: ChatRequest):
     context = "\n\n".join(numbered_blocks) if numbered_blocks else ""
 
     # system 每轮重建：含本轮检索结果；只存 user/assistant 的历史保持干净，
-    # 不预塞 system（避免污染 sessions 结构）。
     if context:
         system_prompt = (
             "你是一个友好的AI助手，用中文回复。\n\n"

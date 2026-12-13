@@ -2,6 +2,7 @@
 
 全部用 monkeypatch 打桩，不调真实模型、不起真实服务（T4 用 TestClient 直连 ASGI）。
 """
+
 import json
 
 import pytest
@@ -102,7 +103,7 @@ def test_stream_midway_error_rolls_back_history(monkeypatch):
     assert len(errors) == 1
     assert dones == []
 
-    # 回滚后 session 不应残留 assistant（当前 user 已 pop，历史只剩 pre-stream 状态）
+    # 回滚后 session 不应残留 assistant
     hist = backend.sessions.get("s1", [])
     roles = [m["role"] for m in hist]
     assert "assistant" not in roles

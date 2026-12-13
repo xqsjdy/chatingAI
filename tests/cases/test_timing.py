@@ -3,6 +3,7 @@
 只 patch vector_store._store（不 patch _embedding），沿用真实 similarity_search_with_score 主路径；
 rerank 恒等由 conftest 的 RERANK_DISABLED=1 提供。离线确定性，不加载模型、不起服务。
 """
+
 import pytest
 
 import vector_store

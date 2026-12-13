@@ -202,14 +202,7 @@ def store_chunks(chunks: list[str], source: str) -> tuple[int, int]:
 
 
 def add_document(file_path: str, file_type: str, source: str) -> tuple[int, int]:
-    """解析文件并写入向量库，返回 (新增块数, 移除旧块数)。空文档返回 (0, 0)。
-
-    source 为**必填**（调用方必须传规范化的上传文件名，不得隐式用临时路径 basename
-    推导——那是历史 bug 成因；隐含推导只会给“同名覆盖/差集删除/source 溯源”留复发通道）。
-    移出的旧块 = 同一 source 更新时不在本次新 ids 里的旧块（差集删除），
-    供后端响应体展示“已替换同名文档（旧块 M 个已移除）”。
-    保留下来的原因：不破坏现有调用方（backend、eval/、tests/）。
-    """
+    """解析文件并写入向量库，返回 (新增块数, 移除旧块数)。空文档返回 (0, 0)。"""
     text = parse_document(file_path, file_type)
     chunks = split_document(text)
     return store_chunks(chunks, source)

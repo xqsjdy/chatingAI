@@ -1,16 +1,9 @@
-"""一次性诊断：纯测量，不改 production code 与检索实现。
-
-只新建诊断脚本。vector_store / backend / run_eval 一律不动。不改 chunk_size /
-不改阈值 /不装 reranker / 不写混合检索实现代码。复用现有 embedding 模型与
-langchain Chroma 检索，另用 jieba + rank_bm25（纯本地离线）做 BM25。
-
-四个测量（单进程一次跑完，模型只加载一次）：
+"""
   测量一：gold 真实向量 rank —— 拉 top-50、阈值 0 不截断，逐条报 rank
   测量二：纯离线 BM25 的 gold rank（jieba 分词 + BM25Okapi, 120 块原文）
   测量三：RRF(k=60) 融合 向量top-50 与 BM25 top-50 预演 hit@3 / hit@1
   测量四：gold ∈ 向量 top-50 的比例 X%（rerank 理论上限）
 
-运行: python scripts/diag_rank.py
 """
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -62,7 +55,7 @@ def main():
             content2seq.setdefault(content, int(idx))
         n = len(seq2content)
 
-        # 收集 answerable 的 gold 块 content（用 gold_span 子串定位）
+        # 收集 answerable 的 gold 块 content
         in_scope = [q for q in questions if not q["out_of_scope"]]
         gold_content = {}
         for q in in_scope:

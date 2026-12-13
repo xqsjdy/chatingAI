@@ -1,13 +1,5 @@
-"""
-廉价离线条目：验证 system 拼接、未找到分支、阈值过滤三处确定性行为。
+"""廉价离线条目：验证 system 拼接、未找到分支、阈值过滤三处确定性行为。"""
 
-这些用例不需要建库、不需要下载/加载嵌入模型——全部走 mock 挂载点：
-  - 前两条用 conftest 的 session 级 engine（已把 backend.search_relevant_chunks / call_llm
-    替换为本地实现），断言 system 内容是否包含检索资料（证明拼接生效）或走未找到分支；
-  - 第三条直接对 vector_store.search_relevant_chunks 注入 fake store，验证低分项被阈值过滤。
-
-门禁性质：全是确定性断言（gold 召回与否 / system 措辞），不是比例指标，可安全参与 gate。
-"""
 import os
 import math
 
@@ -15,11 +7,11 @@ import pytest
 
 import backend
 import vector_store
-import run_eval  # conftest 已把 eval/ 挂进 sys.path
+import run_eval
 
 
 def wait_until_ready(client, task_id, timeout=30.0):
-    """轮询 GET /tasks/{task_id} 直到 status in (ready, failed)。上传由 B 阶段异步处理。"""
+    """轮询 GET /tasks/{task_id} 直到 status in (ready, failed)。"""
     import time as _time
 
     started = _time.time()
@@ -114,7 +106,7 @@ def test_add_document_first_upload_does_not_call_delete(monkeypatch):
     """差集删除边界一：首次上传（库中无该 source 旧块）时不得调用 vs.delete。
 
     用假的 add_texts / get / delete 记录调用；首传时 get 返回空 ids，
-    stale 为空 -> delete 不应被调用（空 delete 无意义且若被调用说明误删）。
+    stale 为空 -> delete 不应被调用。
     """
     calls = {"add": 0, "get": 0, "delete": 0}
 
@@ -151,10 +143,10 @@ def test_add_document_first_upload_does_not_call_delete(monkeypatch):
 
 @pytest.mark.smoke
 def test_add_document_same_id_reupload_is_idempotent(monkeypatch):
-    """差集删除边界二：同一内容重传时 id 相同（幂等），不得报错，且 removed=0。
+    """差集删除边界二：同一内容重传时 id 相同，不得报错，且 removed=0。
 
     同内容第二次 add：新 ids 与旧 ids 完全一致 -> stale 空 -> 不 delete，不报错。
-    fake store 模拟“库里已存在同 id 块”，第二次 add_texts 应正常执行（幂等）。
+    fake store 模拟“库里已存在同 id 块”，第二次 add_texts 应正常执行。
     """
     class FakeStore:
         def __init__(self):
@@ -239,7 +231,6 @@ def test_wilson_clamp_only_guards_float_extremes():
         assert clo <= success / n <= chi
 
     # 85/85 的原始上界会得到 ~1.0000000000000002（纯浮点），clamp 后应修平到 1.0：
-    # 这正是 clamp 存在的意义，且修正量 ~1e-16 << 1e-9，符合 (b)。
     assert run_eval.wilson_interval(85, 85)[1] == 1.0
 
 
@@ -336,7 +327,7 @@ def test_upload_route_wires_add_document_scoped_delete(client, monkeypatch):
 
 @pytest.mark.smoke
 def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
-    """串联用例 B（反向：只删同名，别误伤其他 source）。
+    """串联用例 B（反向：只删同名）。
 
     库里同时有 a.txt 与 b.txt；上传“新内容”的 a.txt 后：
       - a.txt 的旧块被差集删除（removed_old>0）；
@@ -359,7 +350,7 @@ def test_upload_new_a_keeps_b_untouched(client, monkeypatch):
     assert b_ids_before, "b.txt 应已在库中"
     a_ids_old = fake.ids_of("a.txt")
 
-    # 上传新 a.txt：新内容（与旧 a 不同，切块哈希必然不同）
+    # 上传新 a.txt：新内容
     a_new = ("doc_a 全新改版后的正文。doc_a 增加了一段此前没有的内容，切块会变。"
              + " 补充尾句防止与旧块哈希重复。").encode("utf-8")
     r = client.post("/upload", files={"file": ("a.txt", a_new, "text/plain")})

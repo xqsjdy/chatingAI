@@ -1,13 +1,5 @@
 import os
-# P0-2：新克隆仓库缺 .env 时，pytest 不得在 collection 阶段崩。
-# 必须在 import backend（其顶层会检查 ZHIPU_API_KEY 并 raise）之前就垫一个假 key，
-# 否则无 .env 的环境里测试收集阶段直接 fail。只影响测试，不改生产 backend.py 的 fail-fast。
 os.environ.setdefault("ZHIPU_API_KEY", "test-key")
-# P0-6: 重排层默认恒等。CI / 测试一律不走真实 reranker（1.1GB 模型），
-# 且禁止下载。vector_store.search_relevant_chunks 内的 rerank.rerank 读到这个
-# 变量为 1 时原序截断、不加载模型；test_rerank.py 用 monkeypatch 单独关掉它并
-# 注入假分数来测纯排序逻辑。必须在 import vector_store / rerank 之前设置，
-# 否则 rerank 模块级 RERANK_DISABLED 读到的是旧值。
 os.environ.setdefault("RERANK_DISABLED", "1")
 import sys
 import tempfile
@@ -25,10 +17,7 @@ _EVAL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 if _EVAL_DIR not in sys.path:
     sys.path.insert(0, _EVAL_DIR)
 
-# 在导入阶段就把 KB_DIR 指到临时目录：
-# backend.vector_store 在 import 时就读取了持久化目录（PERSIST_DIR），
-# 只有这里先设置环境变量，才能保证所有测试（含 lifespan 里的 init_vector_store）
-# 都落在隔离目录，而不污染项目根目录的真实 chroma_db/。
+
 os.environ["KB_DIR"] = tempfile.mkdtemp(prefix="test_kb_")
 
 

@@ -1,7 +1,7 @@
 """
 上传命名语义用例（离线）：source 归一化的身份/展示分离、同名覆盖、坏 PDF 业务错误。
 
-与 tests/test_upload.py（旧集成，请求真实 server）不同，本文件走 conftest 的
+与 tests/test_upload_fake.py（旧集成，请求真实 server）不同，本文件走 conftest 的
 ASGI client + 注入 fake store，只在内存观察 add_document 写入的 metadata，不联网。
 
 三类用例（均为确定性断言，可参与 gate）：
@@ -10,11 +10,8 @@ ASGI client + 注入 fake store，只在内存观察 add_document 写入的 meta
   2) [合法 PDF] "报告.PDF" 上传：用 tests/test_files/rag_legal.pdf（reportlab 画的一页带文字）
      断言 200 + source=="报告.pdf" + 切块中含已知文本。
   3) [坏 PDF] 上传 0 字节 tests/test_files/test_doc.pdf：断言 422（业务错误），**不是 500**。
-
-身份/展示分离：
-  - metadata 存规范名（身份 / 同名覆盖键）；
-  - 响应 name == 原名（展示）、normalized_name == 规范名（身份）。
 """
+
 import os
 
 import pytest
@@ -22,7 +19,7 @@ import pytest
 import vector_store
 
 KNOWN = "RAG（检索增强生成）是一种结合信息检索与大语言模型的技术，让AI基于特定知识库回答问题。"
-# tests/cases/test_upload.py 上溯 2 层到 tests/，再进 test_files/
+# 上溯 2 层到 tests/，再进 test_files/
 _TESTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAG_LEGAL_PDF = os.path.join(_TESTS_DIR, "test_files", "rag_legal.pdf")
 EMPTY_PDF = os.path.join(_TESTS_DIR, "test_files", "test_doc.pdf")

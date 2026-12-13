@@ -5,9 +5,9 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  # 夜间评测：真 LLM 生成侧（eval_generation）
+  # 夜间评测（真 LLM 生成侧）
   schedule:
-    - cron: '23 21 * * *'   # 每日 UTC 21:23（本地凌晨，避开整点流量）
+    - cron: '23 21 * * *'   # 每日 UTC 21:23
   workflow_dispatch:
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # 缓存 HF 模型目录：bge-small-zh-v1.5 只需首次下载，命中即秒过
+      # 缓存 HF 模型目录
       - name: Cache HuggingFace models
         uses: actions/cache@v4
         with:
@@ -46,12 +46,12 @@ jobs:
       #   PR 主流程摘除；等 A 阶段真评测用例（golden 召回确定性断言）落地后再接入。
       - name: Smoke + regression (offline, deterministic gate)
         env:
-          # 重排层恒等开关：CI 不加载 / 不下载 bge-reranker（1.1GB），也不掺模型。
+          # 重排层恒等开关：CI 不加载 / 不下载 bge-reranker，也不掺模型。
           # 真实重排只在本机手动跑，不进 CI。详见 rerank.py 的 RERANK_DISABLED。
           RERANK_DISABLED: "1"
         run: pytest -m "smoke or regression" -v --tb=short
 
-  # ---------- nightly：真 LLM 生成侧评测（secret 缺失 skip，不 fail） ----------
+  # ---------- nightly：真 LLM 生成侧评测（secret 缺失 skip） ----------
   nightly_generation:
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -76,7 +76,6 @@ jobs:
           pip install pytest pytest-html httpx pyyaml
 
       # eval_generation 已从 nightly 摘除：全仓库当前 0 个用例打该 marker，
-      # 跑它只是空集假门禁（同样的问题 eval_retrieval 已在 PR/nightly 一并摘除）。
       # TODO: A 阶段接入真实 LLM 生成侧评测（golden 确定性断言）后，再把
       #   eval_generation 加回下方 -m 并恢复 RUN_LLM_EVAL / ZHIPU_API_KEY。
       - name: Nightly offline gate (smoke + regression)

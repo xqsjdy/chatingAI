@@ -1,11 +1,5 @@
-"""reranker 模型本地就绪校验（不再是下载脚本）。
+#reranker 模型本地就绪校验。
 
-模型已手动落到本地目录 RERANK_MODEL（本仓库不上 CI 下载，见 rerank.py）。
-本脚本只做存在性与关键文件校验：config.json / tokenizer / 权重文件在不在，
-缺哪个列哪个，返回非零退出码。不进 pytest。
-
-用法：python scripts/dl_reranker.py
-"""
 import os
 import sys
 

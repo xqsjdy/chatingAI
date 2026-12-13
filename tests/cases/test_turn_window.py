@@ -6,6 +6,7 @@
   C 6 轮完整历史, max_turns=5 → 第 2 个 user 的 index
   D 集成：sessions 开头被注入 assistant 时，传给模型的 messages[1] 必须是 user
 """
+
 from pathlib import Path
 
 import pytest

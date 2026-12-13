@@ -1,14 +1,5 @@
-"""rerank 层纯函数测试：不加载真实 bge-reranker 模型，不联网。
+# rerank 层纯函数测试：不加载真实 bge-reranker 模型，不联网。
 
-rerank.rerank(query, chunks, top_n) 的真实重排依赖 compute_scores 注入假分数来测
-截断 / 重排顺序 / 空候选 / 候选数不足 —— 这些都是确定性纯逻辑，不需要 1.1GB 模型。
-
-conftest 在 import 阶段已设 RERANK_DISABLED=1（CI/测试默认恒等，绝不下载模型）。
-本文件用 monkeypatch 注入假 compute_scores / 假 get_encoder 并临时关掉
-RERANK_DISABLED，走真实 rerank 逻辑但分数是脚本编写的——函数级作用域，
-不影响别处，也不触模型。get_encoder 被换成一个一调就 raise 的守卫：若 rerank
-意外去加载真模型，用例立刻失败。这不只是测试，还是"禁止静默降级/静默加载"的守门。
-"""
 import pytest
 
 import rerank
@@ -16,7 +7,7 @@ import rerank
 
 @pytest.fixture
 def rerank_pure(monkeypatch):
-    """关掉 RERANK_DISABLED，注入假分数源，走真实 rerank 逻辑但绝不碰模型。"""
+    """关掉 RERANK_DISABLED，注入假分数源，走真实 rerank 逻辑"""
     monkeypatch.setattr(rerank, "RERANK_DISABLED", False)
     monkeypatch.setattr(rerank, "compute_scores", _fake_scores)
     monkeypatch.setattr(rerank, "get_encoder",
@@ -37,11 +28,7 @@ def rerank_identity(monkeypatch):
 
 
 def _fake_scores(query, chunks):
-    """每个块 content 里嵌一个目标数字，返回它 /10 作为重排分（确定性）。
-
-    例如 content 含 'X 第9条' -> 0.9，'第3条' -> 0.3。分越大重排后越靠前。
-    不存在的块按 0 处理。
-    """
+    # 每个块 content 里嵌一个目标数字，返回它 /10 作为重排分（确定性）。
     out = []
     for c in chunks:
         v = 0
@@ -85,12 +72,12 @@ def test_empty_candidates_returns_empty(rerank_pure):
     """候选为空 -> 返回空列表，不抛，不触模型（get_encoder 守卫会 raise 被证明不触发）。"""
     out = rerank.rerank("query", [], top_n=3)
     assert out == [], "空候选必须返回空列表"
-    # 若 rerank 错误地尝试加载模型，rerank_pure 注入的 get_encoder 会 raise -> 本行不会到
+    # 若 rerank 错误地尝试加载模型，rerank_pure 注入的 get_encoder 会 raise
 
 
 @pytest.mark.regression
 def test_fewer_candidates_than_top_n_returns_all(rerank_pure):
-    """候选 2 条 < top_n=5 -> 全部返回，不去凑数。"""
+    """候选 2 条 < top_n=5 -> 全部返回"""
     chunks = [_mk("第4条"), _mk("第2条")]
     out = rerank.rerank("query", chunks, top_n=5)
     assert len(out) == 2, f"候选不足应全回，实际 {len(out)}"
@@ -98,7 +85,7 @@ def test_fewer_candidates_than_top_n_returns_all(rerank_pure):
 
 @pytest.mark.regression
 def test_rerank_disabled_is_identity(rerank_identity):
-    """RERANK_DISABLED=True -> 恒等：原序截断到 top_n，不调 compute_scores，不碰模型。"""
+    """RERANK_DISABLED=True -> 恒等：原序截断到 top_n"""
     chunks = [_mk("第9条"), _mk("第2条"), _mk("第7条")]
     out = rerank.rerank("query", chunks, top_n=2)
     # 恒等 = 保持原顺序，只截断

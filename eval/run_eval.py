@@ -18,8 +18,7 @@ RAG 评测脚本：基于 eval/golden.yaml 金标集评估检索质量。
   本脚本不返回失败码。
 
 阈值口径：
-  --threshold 不设独立默认值，未显式传入时引用 vector_store.SIMILARITY_THRESHOLD，
-  保证脚本与线上口径一致；报告会声明本次阈值的确切来源。
+  --threshold 不设独立默认值，未显式传入时引用 vector_store.SIMILARITY_THRESHOLD
 
 用法：
   python eval/run_eval.py                        # 单档，阈值取线上常量
@@ -37,7 +36,6 @@ import sys
 import tempfile
 import yaml
 
-# 确保可从项目根目录导入 vector_store
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vector_store
 
@@ -111,7 +109,7 @@ def is_hit(retrieved, gold_span):
     """确定性判定：任一检索结果的内容里出现完整金标句即命中。
 
     gold_span 在 validate_golden 已保证可于 eval/corpus 回溯；这里判断该事实
-    是否真的被某块召回（字符级包含），比关键词子串更钉死"gold 是否召回"。
+    是否真的被某块召回（字符级包含）。
     """
     return any(gold_span in r["content"] for r in retrieved)
 
@@ -134,7 +132,7 @@ def wilson_interval(success, n, z=1.96):
 
 
 def evaluate(k, threshold, kb_dir, questions):
-    """跑单档评测，返回 (hits, n_in, correctly_no_hit, n_oos)。"""
+    """单档评测，返回 (hits, n_in, correctly_no_hit, n_oos)。"""
     in_scope = [q for q in questions if not q["out_of_scope"]]
     out_of_scope = [q for q in questions if q["out_of_scope"]]
 
@@ -156,7 +154,7 @@ def evaluate(k, threshold, kb_dir, questions):
 def build_corpus_kb(kb_dir: str, corpus_dir: str):
     """把 eval/corpus 下全部 txt 逐个入库到 kb_dir，返回 (总块数, 文档数)。
 
-    只在独立临时库上跑，绝不污染 ./chroma_db（那是 C 阶段 test_doc.txt 验证库）。
+    只在独立临时库上跑，绝不污染 ./chroma_db。
     """
     vector_store.init_vector_store(kb_dir)
     total = 0

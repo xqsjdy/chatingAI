@@ -4,21 +4,12 @@
 否则 sentence-transformers 初始化时会去 huggingface 做网络检查，这台机器到
 hf 不可达（WinError 10060），每次等满超时才继续甚至卡死。服务进程不卡的唯一
 原因是模型已在内存；独立进程必须走离线缓存。
-
-用法：
-  python scripts/eval_once.py
-  python scripts/eval_once.py --corpus eval/corpus_food_law --golden eval/golden_food_law.yaml
-
---corpus 指向语料**目录**（目录下每个 txt 一文档，现场建临时库）。
---golden 指向金标 yaml。注意新集 golden 的 meta.corpus 是"文件名"不是目录，
-此时路径以 --corpus 为准，不复用 meta.corpus 拼目录。
 """
+
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-# 控制台输出强制 UTF-8，避免 Windows GBK 控制台把中文打成乱码，
-# 保证验收输出可原样贴出
 import sys as _sys
 try:
     _sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -44,8 +35,7 @@ import run_eval     # noqa: E402
 
 
 def cleanup_stale_kb():
-    """清掉上次残留的临时库目录（Windows 下 chromadb 的 sqlite 锁要到
-    进程退出才释放，删不掉就跳过，不为此纠结）。"""
+    """清掉上次残留的临时库目录"""
     pattern = os.path.join(tempfile.gettempdir(), "eval_once_kb_*")
     for d in glob.glob(pattern):
         if os.path.isdir(d):
@@ -145,8 +135,7 @@ def main():
         print(f"数四 score < threshold {threshold:g} 的条数：{sub_threshold}/{n_in}；"
               f"检索结果为空条数：{empty_all}/{n_in}")
 
-        # 补丁2：重排分数观测列（只读，判定仍用上面的 gold 名次口径，一个字不改）。
-        # RERANK_DISABLED=1（基线/CI）时不打这一列，否则会去加载 1.1GB 重排模型。
+        # 补丁2：重排分数观测列。
         if os.environ.get("RERANK_DISABLED") != "1":
             import rerank as _rk
             in_top1 = [vector_store.search_relevant_chunks(q["question"],

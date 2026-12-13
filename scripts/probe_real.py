@@ -1,9 +1,5 @@
-"""真实链路冒烟探针：不 mock，跑真实 Chroma + 真实 bge 模型。
+# 真实链路冒烟探针：不 mock，跑真实 Chroma + 真实 bge 模型。
 
-依次执行 9 步，每步打印 OK/FAIL + 关键实测值；任一步失败打印完整 Traceback 后
-继续下一步，最后汇总失败清单，有失败则 exit 1。只在本地/提交前跑，不进 CI
-门禁（要下模型、要网络）。
-"""
 import os
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("ZHIPU_API_KEY", "test-key")
@@ -13,8 +9,8 @@ import sys
 import tempfile
 import traceback
 
-# scripts/ 的父目录 = 项目根，挂进 sys.path（否则 python scripts/probe_real.py 时
-# sys.path[0] 是 scripts/，import vector_store 会找不到）
+# scripts/ 的父目录 = 项目根，挂进 sys.path
+# sys.path[0] 是 scripts/
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import vector_store
@@ -98,7 +94,7 @@ def main():
 
     step("5.同名重传(差集删除)", s5)
 
-    # 6. 库内该 source 总块数 == s3 的 added（没有翻倍）
+    # 6. 库内该 source 总块数 == s3 的 added
     def s6():
         store = vector_store.get_store()
         got = store.get(where={"source": "probe.txt"}, include=[])
@@ -120,7 +116,7 @@ def main():
 
     step("7.store_chunks(空块) 不删旧数据", s7)
 
-    # 8. 0 字节 PDF：断言抛异常，打印实际异常类型 / MRO / 消息（不预设 ValueError）
+    # 8. 0 字节 PDF：断言抛异常，打印实际异常类型 / MRO / 消息
     def s8():
         bad = os.path.join(docdir, "empty.pdf")
         with open(bad, "wb") as f:

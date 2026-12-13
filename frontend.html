@@ -36,7 +36,7 @@
             if (!message) return;
             input.value = "";
 
-            // 显示用户消息（沿用现有逻辑）
+            // 显示用户消息
             appendMessage("user", message);
 
             // 建一个空的 bot 气泡，逐段追加文字
@@ -59,7 +59,7 @@
                 return;
             }
 
-            // 增量解码：分块边界可能切在多字节字符中间，stream:true 保证不产生乱码
+            // 增量解码
             const decoder = new TextDecoder("utf-8");
             const reader = response.body.getReader();
             let buf = "";
@@ -69,7 +69,7 @@
                 if (done) break;
                 buf += decoder.decode(value, { stream: true });
 
-                // 事件用双换行分隔，不用单换行
+                // 事件用双换行分隔
                 let idx;
                 while ((idx = buf.indexOf("\n\n")) !== -1) {
                     const event = buf.slice(0, idx);

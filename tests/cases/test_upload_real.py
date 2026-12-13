@@ -3,9 +3,6 @@ from pathlib import Path
 import pytest
 import requests
 
-# P1-1：原第 4 行用了根绝对路径 r"/tests/test_files/test_doc.txt"，
-# 在非 Linux/无法挂载 /tests 的环境必然 FileNotFoundError。
-# 改为相对本文件（tests/test_upload.py → tests/ → tests/test_files/）的路径。
 TEST_FILES = Path(__file__).parent / "test_files"
 
 

@@ -5,10 +5,8 @@ __pycache__/
 venv/
 .venv/
 .pytest_cache/
-temp.py
 chroma_db/
 models/
 uploads
 *.log
-CLAUDE.md
 CLAUDE.md

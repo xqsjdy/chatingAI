@@ -1,23 +1,13 @@
 """
-回归测试：多轮对话上下文在第 6 轮之后仍然生效（P0 缺陷回归证据）。
+回归测试：多轮对话上下文在第 6 轮之后仍然生效。
 
 历史缺陷：原实现 `history = sessions[sid][-10:]` 直接对整条列表取尾，而 sessions 结构为
 [system, user, assistant, ...]。当轮数升高后，-10 切片会从列表中段截取，可能：
   1) 把位于 [0] 的 system（装着本轮检索到的资料与“不得编造”约束）挤出窗口；
   2) 切片首项变成孤立的 assistant（截断位置不在 user 处）。
 结果：第 6 轮起 RAG 完全失效、模型退回纯聊天，但外部看起来一切正常。
-
-修复后（P1-8 规格）：
-  - sessions 只存 user/assistant 原始问答，不预塞 system；
-  - system 每轮重建（含本轮检索结果），恒在 messages[0]；
-  - 切片从“最后一个 user（=当前问题）”往前数 MAX_TURNS 个 user 的起点，
-    从那里切到末尾——User 条数 == min(累计轮数, MAX_TURNS)，起点恒为 user。
-
-性能约束（用户明确要求）：
-  - TestClient 与 engine 均为 session 级复用（只跑一次 lifespan，不会每次重载
-    bge 模型，避免 CI 从 60s 变 5 分钟）；
-  - 用例之间只 backend.reset_store() + 换 persist_dir，底层模型对象不重建。
 """
+
 import pytest
 
 import backend
@@ -37,8 +27,7 @@ def _user_contents(msgs):
 
 
 # engine / client 均为 conftest 提供的 session 级共享 fixture：
-# 整个测试过程只建一个 TestClient、lifespan/模型加载只跑一次（复用，不重建），
-# 因此这里不再重复定义。
+# 整个测试过程只建一个 TestClient、lifespan/模型加载只跑一次（复用，不重建）
 
 
 def _say(client, session_id: str, text: str):
@@ -81,7 +70,7 @@ def test_round_six_is_window_boundary(client, engine):
         f"第 6 轮 system 内容必须包含本轮检索到的资料串，actual={last[0]['content'][:60]!r}"
     # 资料串带 [编号](来源) 格式，便于引用校验
     assert "(test_doc.txt)" in last[0]["content"], "第 6 轮 system 必须含 (来源) 标注"
-    # 「不得编造」约束在第 6 轮仍生效（P1-9）
+    # 「不得编造」约束在第 6 轮仍生效
     assert "不得编造" in last[0]["content"], "第 6 轮 system 必须保留不得编造约束"
     # 起点恒为 user（不是孤立 assistant）
     assert last[1]["role"] == "user", f"切片起点应为 user，实际 {last[1]['role']}"
