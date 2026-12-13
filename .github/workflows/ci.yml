@@ -5,16 +5,11 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  # 夜间评测（真 LLM 生成侧）
-  schedule:
-    - cron: '23 21 * * *'   # 每日 UTC 21:23
-  workflow_dispatch:
 
 jobs:
   # ---------- PR 主流程：只跑确定性 / 检索侧，不依赖真 LLM ----------
   pr:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
@@ -39,46 +34,11 @@ jobs:
           pip install -r requirements.txt
           pip install pytest pytest-html httpx pyyaml
 
-      # 门禁只由 smoke / regression 的确定性断言负责（离线，不联网）
-      # TODO: A 阶段接入真评测门禁
-      #   全仓库当前没有任何用例打 eval_retrieval / eval_generation 这两个 marker，
-      #   若在这里用 "... or eval_retrieval" 跑的是空集——假门禁比没有更危险，故先从
-      #   PR 主流程摘除；等 A 阶段真评测用例（golden 召回确定性断言）落地后再接入。
-      - name: Smoke + regression (offline, deterministic gate)
+      # 跑全量离线用例：marker 过滤由 pytest.ini 的 addopts `-m "not e2e"` 决定，
+      # 只排除需要真实服务的 e2e，与本地 `pytest` 行为一致（这里不重复指定 -m）。
+      - name: Full offline suite (deterministic gate)
         env:
           # 重排层恒等开关：CI 不加载 / 不下载 bge-reranker，也不掺模型。
           # 真实重排只在本机手动跑，不进 CI。详见 rerank.py 的 RERANK_DISABLED。
           RERANK_DISABLED: "1"
-        run: pytest -m "smoke or regression" -v --tb=short
-
-  # ---------- nightly：真 LLM 生成侧评测（secret 缺失 skip） ----------
-  nightly_generation:
-    runs-on: ubuntu-latest
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Cache HuggingFace models
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/huggingface
-          key: hf-nightly-${{ runner.os }}-${{ hashFiles('vector_store.py') }}
-          restore-keys: |
-            hf-nightly-${{ runner.os }}-
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-html httpx pyyaml
-
-      # eval_generation 已从 nightly 摘除：全仓库当前 0 个用例打该 marker，
-      # TODO: A 阶段接入真实 LLM 生成侧评测（golden 确定性断言）后，再把
-      #   eval_generation 加回下方 -m 并恢复 RUN_LLM_EVAL / ZHIPU_API_KEY。
-      - name: Nightly offline gate (smoke + regression)
-        env:
-          HF_ENDPOINT: https://hf-mirror.com
-        run: pytest -m "smoke or regression" -v --tb=short
+        run: pytest -v --tb=short
