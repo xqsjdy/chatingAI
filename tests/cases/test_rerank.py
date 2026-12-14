@@ -1,5 +1,7 @@
 # rerank 层纯函数测试：不加载真实 bge-reranker 模型，不联网。
 
+import os
+
 import pytest
 
 import rerank
@@ -81,6 +83,25 @@ def test_fewer_candidates_than_top_n_returns_all(rerank_pure):
     chunks = [_mk("第4条"), _mk("第2条")]
     out = rerank.rerank("query", chunks, top_n=5)
     assert len(out) == 2, f"候选不足应全回，实际 {len(out)}"
+
+
+@pytest.mark.regression
+def test_model_dir_from_env(monkeypatch):
+    """设了 RERANK_MODEL_DIR 时，解析结果等于该变量值。"""
+    monkeypatch.setenv("RERANK_MODEL_DIR", r"D:\custom\bge-reranker-base")
+    assert rerank.resolve_model_dir() == r"D:\custom\bge-reranker-base", \
+        "应优先取环境变量指定路径"
+
+
+@pytest.mark.regression
+def test_model_dir_defaults_to_project_models(monkeypatch):
+    """未设 RERANK_MODEL_DIR 时，默认取项目根下 models/bge-reranker-base。"""
+    monkeypatch.delenv("RERANK_MODEL_DIR", raising=False)
+    got = rerank.resolve_model_dir()
+    # 需以项目根目录为起点，不能依赖 CWD
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(rerank.__file__)))
+    expected = os.path.join(project_root, "models", "bge-reranker-base")
+    assert got == expected, f"应默认到 {expected}，实际 {got}"
 
 
 @pytest.mark.regression

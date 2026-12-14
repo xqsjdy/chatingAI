@@ -2,8 +2,24 @@
 
 import os
 
-# 重排模型
-RERANK_MODEL = r"E:\chatingAI\models\bge-reranker-base"
+# 重排模型目录的环境变量名：优先于默认值，便于换机器不写死路径。
+RERANK_MODEL_DIR_ENV = "RERANK_MODEL_DIR"
+
+
+def resolve_model_dir() -> str:
+    """返回重排模型目录。不加载模型，纯路径解析，便于测试。
+
+    - 设置了 RERANK_MODEL_DIR 环境变量 → 用该值（首次加载前生效：get_encoder
+      有 _encoder 缓存，加载成功后改 env 不会重载）；
+    - 否则默认项目根目录下的 models/bge-reranker-base
+      （项目根 = rerank.py 所在目录的上一级，不依赖 CWD）。
+    """
+    env = os.environ.get(RERANK_MODEL_DIR_ENV)
+    if env:
+        return env
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(project_root, "models", "bge-reranker-base")
+
 
 # 恒等开关：CI / 测试设 RERANK_DISABLED=1 时，不加载模型，原序截断。
 RERANK_DISABLED = os.environ.get("RERANK_DISABLED") == "1"
@@ -24,7 +40,8 @@ def _load_encoder():
     from sentence_transformers import CrossEncoder
     import torch
 
-    ce = CrossEncoder(RERANK_MODEL, device="cpu")
+    # 加载时现场解析路径：支持首次加载前改 env 指定模型目录。
+    ce = CrossEncoder(resolve_model_dir(), device="cpu")
     # 显式断言 device，不依赖 CUDA_VISIBLE_DEVICES
     assert str(next(ce.model.parameters()).device) == "cpu", "reranker 必须在 CPU 上运行"
     _encoder = ce

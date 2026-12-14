@@ -17,7 +17,8 @@ REQUIRED = [
 
 
 def main():
-    model_dir = rerank.RERANK_MODEL
+    # 用与加载器同一函数解析目录：下载到哪 == 加载找哪，避免 A/B 两处漂移。
+    model_dir = rerank.resolve_model_dir()
     print(f"校验本地模型目录：{model_dir}")
     if not os.path.isdir(model_dir):
         print(f"FAIL: 目录不存在 {model_dir}")
