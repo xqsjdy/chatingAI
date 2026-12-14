@@ -19,20 +19,20 @@
 
 ## 技术架构
 
-| 组件 | 技术选型 |
-|------|----------|
-| 后端框架 | FastAPI |
-| Web 服务器 | Uvicorn |
-| 大模型 API | 智谱 AI（glm-4-flash） |
-| 向量数据库 | Chroma（langchain-chroma，cosine 度量） |
-| 文本嵌入模型 | BAAI/bge-small-zh-v1.5（512 维，CPU，归一化嵌入） |
-| 重排模型 | BAAI/bge-reranker-base（CrossEncoder，CPU） |
-| 文本切分 | langchain-text-splitters（chunk=350，overlap=50） |
-| PDF 解析 | pypdf |
-| 功能自动化测试 | pytest + TestClient + pytest-html |
-| 性能/接口测试 | Apache JMeter |
-| 接口调试 | Postman |
-| 环境变量 | python-dotenv |
+| 组件      | 技术选型                                           |
+|---------|------------------------------------------------|
+| 后端框架    | FastAPI                                        |
+| Web 服务器 | Uvicorn                                        |
+| 大模型 API | 智谱 AI（glm-4-flash）                             |
+| 向量数据库   | Chroma（langchain-chroma，cosine 度量）             |
+| 文本嵌入模型  | BAAI/bge-small-zh-v1.5（512 维，CPU，归一化嵌入）        |
+| 重排模型    | BAAI/bge-reranker-base（CrossEncoder，CPU）       |
+| 文本切分    | langchain-text-splitters（chunk=350，overlap=50） |
+| PDF 解析  | pypdf                                          |
+| 功能自动化测试 | pytest + TestClient + pytest-html              |
+| 性能/接口测试 | Apache JMeter                                  |
+| 接口调试    | Postman                                        |
+| 环境变量    | python-dotenv                                  |
 
 ## 目录结构
 
@@ -68,6 +68,11 @@ chatingAI/
 │   ├── __init__.py
 │   ├── conftest.py         # 全局 fixture（KB_DIR 隔离、engine、client、mock_llm）
 │   ├── postman_collection.json
+│   ├── jmeter/                  # JMeter 性能与接口测试
+│   │   └── jmeter_report.png        # JMeter 测试报告
+│   ├── postman/                  # Postman 接口测试
+│   │   ├── postman_collection.json        # Postman 测试计划
+│   │   └── Postman_report.png        # Postman 测试报告
 │   ├── cases/              # 按案例细分的测试
 │   │   ├── test_chat.py            # 聊天接口（正常/空消息/缺字段）
 │   │   ├── test_chat_context.py    # 多轮上下文记忆
@@ -82,13 +87,10 @@ chatingAI/
 │   │   ├── test_upload_fake.py     # 上传（mock 检索）
 │   │   ├── test_upload_real.py     # 上传（真实向量库）
 │   │   └── test_frontend.py        # 前端页面
-│   └── test_files/             # 测试用样例文件（txt/pdf）
-│
-├── .github/workflows/ci.yml # CI 工作流（pytest smoke+regression、缓存 HF 模型）
-└── jmeter/                  # JMeter 性能与接口测试
-    ├── chatingAI.jmx        # JMeter 测试计划
-    ├── test_data.csv        # CSV 参数化测试数据
-    └── report               # 命令行生成的 HTML 测试报告
+│   └── report.html             # 命令行生成的 HTML 测试报告
+└── .github/workflows/ci.yml # CI 工作流（pytest smoke+regression、缓存 HF 模型）
+
+    
 ```
 
 ## 部署与运行
@@ -97,7 +99,7 @@ chatingAI/
 
 - Python 3.8 或更高版本
 - 有效的智谱 AI API 密钥
-- 首次运行需联网下载嵌入模型 `bge-small-zh-v1.5`（约 100MB+）与重排模型 `bge-reranker-base`
+- 首次运行需联网自动拉取 embedding 模型 `BAAI/bge-small-zh-v1.5`（约 95MB）；reranker 模型 `BAAI/bge-reranker-base`（约 1.1GB）需手动准备，见下方「准备模型」
 
 ### 安装步骤
 
@@ -109,26 +111,88 @@ chatingAI/
 pip install -r requirements.txt
 ```
 
-4. 下载模型到本地缓存：
+### 准备模型
 
-```bash
-# 嵌入模型由启动时自动从 hf-mirror 下载并缓存
-# 重排模型：见 scripts/dl_reranker.py 对应的路径 E:\chatingAI\models\bge-reranker-base
-```
+本项目用到两个模型，来源和准备方式不同：
 
-5. 在项目根目录下创建 `.env` 文件，内容如下：
+1. **embedding 模型：`BAAI/bge-small-zh-v1.5`（约 95MB）**
+   由 sentence-transformers 在服务首次启动时自动从 HuggingFace 拉取（脚本已设
+   `HF_ENDPOINT=https://hf-mirror.com` 走镜像），无需手动下载。
+
+2. **reranker 模型：`BAAI/bge-reranker-base`（ModelScope 途径实际下载约 3.1GB）**
+   必须手动准备。体积口径：ModelScope 会下到 `model.safetensors` 与
+   `pytorch_model.bin` 两份等价权重，外加 `onnx/` 目录（ModelScope 附带）；
+   加载只用到 `model.safetensors`。onnx/ 与 pytorch_model.bin 均非加载必需，可按需删除。
+   加载时按以下顺序取目录：
+   - 先看环境变量 `RERANK_MODEL_DIR`，设了就用它的值；
+   - 没设则用项目根下 `models/bge-reranker-base`。
+   （即：你想放到哪都行——`models/` 下是默认位，或用 `RERANK_MODEL_DIR` 指到别处。）
+
+   `models/` 已被 `.gitignore` 排除，clone 下来是空的。先把模型下到默认位置
+   `models/bge-reranker-base`（或下到别处后用 `RERANK_MODEL_DIR` 指过去）。
+   两种下载途径，首选 ModelScope：
+
+   - **ModelScope（首选，国内直连、支持断点续传）**：`modelscope` 命令不在
+     `requirements.txt` 里，需先 `pip install modelscope`，再：
+
+     ```bash
+     modelscope download BAAI/bge-reranker-base --local-dir models/bge-reranker-base
+     ```
+
+     注：ModelScope 该仓库会附带 `onnx/` 和 `configuration.json`（ModelScope 特有），
+     属正常现象，可忽略，不影响加载。
+
+   - **HuggingFace（备选）**：`hf` 命令已随依赖提供，但必须先设镜像，否则连不上。
+     在本 shell 里先设 `HF_ENDPOINT` 再下载：
+
+     ```powershell
+     $env:HF_ENDPOINT = "https://hf-mirror.com"
+     hf download BAAI/bge-reranker-base --local-dir models/bge-reranker-base
+     ```
+
+     （`hf` 来自 `huggingface_hub`，由 `sentence-transformers` 一并装入，无需额外安装；
+     旧命令 `huggingface-cli` 已废弃不可用，别用它。先设 `HF_ENDPOINT` 的原因是：代码里设的
+     镜像只对服务进程生效，`hf` 是独立进程看不到它；不设会直连 huggingface.co 并失败
+     （实测 SSL 证书校验失败）。）
+
+   下完可用 `python scripts/dl_reranker.py` 校验本地文件是否齐备
+   （它检查 config / tokenizer / sentencepiece / model.safetensors 五个必需文件，
+   缺失会报错退出并列出缺项）。注意该脚本只做就绪校验，不负责下载。
+
+   已知限制：校验脚本要求存在 `model.safetensors`，目前只在 ModelScope 副本上确认过；
+   若走 HuggingFace 途径后校验提示缺该文件，说明该镜像未提供 safetensors 版权重，
+   此时目录里有 `pytorch_model.bin` 即可离线加载（CrossEncoder 两者都认），
+   或直接改用 ModelScope 途径。
+
+3. **想先跳过重排（省掉这次下载）**：
+   设 `RERANK_DISABLED=1` 再启动。此时重排退化为恒等（原序截断取 top-k），
+   检索质量会降到 hit@3 16/20——只是省资源的过渡，并非完整效果。
+
+4. 在项目根目录下创建 `.env` 文件，内容如下：
 
 ```
 ZHIPU_API_KEY=your_api_key_here
 ```
 
-6. 启动后端服务：
+5. 启动后端服务：
 
 ```bash
 uvicorn backend:app --reload --port 8000
 ```
 
-7. 使用浏览器打开 `frontend.html`，即可进行流式对话、上传文档测试。
+6. 使用浏览器打开 `frontend.html`，即可进行流式对话、上传文档测试。
+
+### 配置
+
+- **LLM**：使用智谱 AI 的 `glm-4-flash` 模型，需要 API Key，写在项目根目录的 `.env` 里：
+
+  ```
+  ZHIPU_API_KEY=your_api_key_here
+  ```
+
+  （变量名以 `backend.py` 为准；启动时未读到会直接报错退出。）
+- **端口**：固定 `8000`。`frontend.html` 里请求地址是硬编码的
+  `http://localhost:8000/...`，若改端口，`frontend.html` 与启动命令要一起改。
 
 ## API 接口说明
 
@@ -139,19 +203,19 @@ uvicorn backend:app --reload --port 8000
 
 **请求体：**
 
-| 字段 | 类型 | 必填 | 描述 |
-|------|------|------|------|
-| session_id | string | 是 | 会话标识符，用于区分不同对话 |
-| message | string | 是 | 用户输入的消息（不能为空，为空返回 400） |
+| 字段         | 类型     | 必填 | 描述                     |
+|------------|--------|----|------------------------|
+| session_id | string | 是  | 会话标识符，用于区分不同对话         |
+| message    | string | 是  | 用户输入的消息（不能为空，为空返回 400） |
 
 **响应体：**
 
-| 字段 | 类型 | 描述 |
-|------|------|------|
-| reply | string | 模型生成的回复内容 |
-| citations | array | 引用的来源（index/filename/chunk_no/score/snippet），无引用则为空数组 |
-| citation_diag | dict | 引用解析诊断（out_of_range / unparsed / parse_fail_count） |
-| timing | dict | 耗时（retrieve_ms / llm_ms / total_ms） |
+| 字段            | 类型     | 描述                                                    |
+|---------------|--------|-------------------------------------------------------|
+| reply         | string | 模型生成的回复内容                                             |
+| citations     | array  | 引用的来源（index/filename/chunk_no/score/snippet），无引用则为空数组 |
+| citation_diag | dict   | 引用解析诊断（out_of_range / unparsed / parse_fail_count）    |
+| timing        | dict   | 耗时（retrieve_ms / llm_ms / total_ms）                   |
 
 **示例请求：**
 
@@ -220,12 +284,12 @@ python scripts/probe_real.py
 
 **分层用例**：
 
-| 分层 | 说明 |
-|------|------|
-| smoke | 冒烟，验证核心链路连通（快速） |
-| regression | 回归，覆盖历史缺陷与核心行为 |
-| e2e | 需要真实 server + 真实 LLM，不进 CI |
-| eval_* | 评测侧选件（检索/生成），比例指标只输出趋势、不参与 gate |
+| 分层         | 说明                              |
+|------------|---------------------------------|
+| smoke      | 冒烟，验证核心链路连通（快速）                 |
+| regression | 回归，覆盖历史缺陷与核心行为                  |
+| e2e        | 需要真实 server + 真实 LLM，不进 CI      |
+| eval_*     | 评测侧选件（检索/生成），比例指标只输出趋势、不参与 gate |
 
 ### 二、RAG 评测（eval/）
 
@@ -244,6 +308,16 @@ python eval/run_eval.py --k 5 --kb <dir>
 ```
 
 > 比例指标（命中率/拒答率）在 100 样本下 Wilson 区间宽度大，不用于判定失败；门禁由确定性断言（gold 是否被召回）在 pytest 侧保证。评测脚本不返回失败码。
+
+#### 评测结果
+
+- **开发集（20 条）**：重排前 hit@3 16/20；上线 bge-reranker-base 后 hit@3 20/20；
+  hit@1 前后均为 14/20。
+- **留出集（10 条，未参与调参）**：hit@3 9/10，hit@1 8/10。
+- **唯一失败用例**：gold 在向量检索引擎里排第 4（向量 rank 4/50，分 0.7034），
+  reranker 见过它但没有抬进 top3。已知机制上限：cross-encoder 判的是「这段是否在
+  回答你」，判不了「它是不是规则本体」，这类问题调参解决不了。
+- **已知边界**：所有候选的 rerank 分 ≥0.98（含答错那条），所以拒答不能靠分数阈值实现。
 
 ### 三、JMeter 接口与性能测试
 
@@ -293,6 +367,6 @@ jmeter -n -t jmeter/chatingAI.jmx -l result.jtl -e -o jmeter/report   # 命令�
 
 ## 测试报告
 
-![Postman测试报告](Postman_report.png)
+![Postman测试报告](tests/postman/Postman_report.png)
 
-![JMeter 性能测试报告](jmeter_report.png)
+![JMeter 性能测试报告](tests/jmeter/jmeter_report.png)
