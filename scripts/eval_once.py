@@ -65,7 +65,7 @@ def main():
     kb_dir = tempfile.mkdtemp(prefix="eval_once_kb_")
     try:
         questions, _meta = run_eval.load_golden(golden_path)
-        # 建库：目录下每个 txt 一文档入库到临时目录
+        # 建库：目录下每个 txt 文档入库到临时目录
         n_chunks, n_docs = run_eval.build_corpus_kb(kb_dir, corpus_dir)
 
         # 数一：库内真实块算字符长度。langchain Chroma 公开 .get() 可读回
@@ -148,10 +148,12 @@ def main():
                   f"min={min(a_scores)!r} median={sorted(a_scores)[len(a_scores)//2]!r} "
                   f"max={max(a_scores)!r}")
             o1_scores = []
-            print("  OOS 侧逐条（5 条）：")
+            print(f"  OOS 侧逐条（{len(out_of_scope)}条）：")
             for q in out_of_scope:
                 r = vector_store.search_relevant_chunks(q["question"],
                                                         k=1, threshold=threshold)
+                if out_of_scope == '':
+                    print("本集无 OOS，跳过 OOS 侧观测")
                 if r:
                     s = _rk.compute_scores(q["question"], [r[0]])[0]
                     o1_scores.append(s)

@@ -1,4 +1,5 @@
 import asyncio
+from asyncio import CancelledError
 import os
 import re
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
@@ -52,8 +53,20 @@ sessions: Dict[str, List[Dict]] = {}
 TASKS: Dict[str, dict] = {}
 _tasks_lock = asyncio.Lock()
 
+# 上传并发控制：
+#   MAX_BUSY_UPLOADS  - 占坑上限（处理中 pending/parsing/chunking/embedding 合计），
+#                       第 6 个立刻 429 拒绝（+Retry-After: 5）。
+#   MAX_RUNNING_PARSES- CPU 密集段（解析/切块/embedding）同时最多 2 个，多了只会互相拖慢。
+#   占坑数从任务表状态直接统计（_busy_count），不另开全局计数器——状态机是唯一真相。
+MAX_BUSY_UPLOADS = 5
+MAX_RUNNING_PARSES = 2
+_BUSY_STATUSES = ("pending", "parsing", "chunking", "embedding")
+
 # 正在执行的后台任务强引用集：asyncio 只保留弱引用，不持有的话 task
 _running: set[asyncio.Task] = set()
+
+# 上限 CPU 密集段并发的信号量（解析/切块/embedding 串行共享，最多 2 个同时跑）
+_parse_sem = asyncio.Semaphore(MAX_RUNNING_PARSES)
 
 # 上传落盘目录
 UPLOAD_DIR = Path("uploads")
@@ -300,6 +313,19 @@ def reset_store():
     sessions.clear()
 
 
+def _busy_count():
+    """占坑数 = 从任务表状态统计进入中/排队中的任务数。状态机是唯一真相，不再开全局计数器。"""
+    return sum(1 for t in TASKS.values() if t.get("status") in _BUSY_STATUSES)
+
+
+
+
+
+
+def admission_allowed(busy: int, cap: int) -> bool:
+    """准入判定（纯函数，可离线测）：占用严格小于上限才放行；busy == cap 拒绝。"""
+    return busy < cap
+
 
 
 async def _set_status(task_id: str, status: str, **extra) -> None:
@@ -330,17 +356,37 @@ async def _process_task(task_id: str) -> None:
     if t is None:
         return
     try:
-        await _set_status(task_id, "parsing")
-        text = await asyncio.to_thread(vector_store.parse_document, t["path"], t["file_type"])
-        await _set_status(task_id, "chunking")
-        chunks = await asyncio.to_thread(vector_store.split_document, text)
-        await _set_status(task_id, "embedding")
-        added, removed_old = await asyncio.to_thread(
-            vector_store.store_chunks, chunks, t["normalized_name"])
-        await _set_status(task_id, "ready", added=added, removed_old=removed_old)
+        # CPU 密集段（解析/切块/embedding）串行共享 _parse_sem：最多 2 个同时跑，
+        # 排队的任务停在 pending（占一个坑），空出位置再进 parsing。
+        async with _parse_sem:
+            await _set_status(task_id, "parsing")
+            text = await asyncio.to_thread(vector_store.parse_document, t["path"], t["file_type"])
+            await _set_status(task_id, "chunking")
+            chunks = await asyncio.to_thread(vector_store.split_document, text)
+            await _set_status(task_id, "embedding")
+            added, removed_old = await asyncio.to_thread(
+                vector_store.store_chunks, chunks, t["normalized_name"])
+            await _set_status(task_id, "ready", added=added, removed_old=removed_old)
+    except CancelledError as e:
+        # 任务取消：先写终态（否则占坑永不释放、队列卡死），写完后要重新抛出——
+        # 取消必须向上传播，不能吞成 failed；写终态本身若再出错则吞掉，不让兜底掩盖取消。
+        try:
+            await _set_status(task_id, "failed",
+                              error=f"{type(e).__name__}: {str(e)[:200]}")
+        except BaseException:
+            pass
+        raise
     except Exception as e:
-        await _set_status(task_id, "failed",
-                          error=f"{type(e).__name__}: {str(e)[:200]}")
+        # 占坑兜底：任何异常路径都必须写终态，否则 pending 坑永不释放，队列会被永久卡死。
+        # 只用 Exception 收窄——SystemExit/KeyboardInterrupt/GeneratorExit 是进程级中断，
+        # 不是业务失败，不记 failed、吞掉（进程都要死了，坑位泄漏无所谓，但把中断当业务失败
+        # 会误导排查）。Cancel 已在上方单独分支处理。
+        # 后台任务无人 await，普通异常写完后不抛出，避免 "Task exception was never retrieved" 噪音。
+        try:
+            await _set_status(task_id, "failed",
+                              error=f"{type(e).__name__}: {str(e)[:200]}")
+        except BaseException:
+            pass
 
 
 @app.post("/upload", status_code=202)
@@ -383,7 +429,17 @@ async def upload_file(file: UploadFile = File(...)):
         raise HTTPException(422, "文件内容不能为空")
 
     now = datetime.now().isoformat()
+    # 坑位准入：数占用 + 判超限 + 放行/拒绝必须在**同一个加锁块**内完成，块内无 await——
+    # 中途只要让出一次控制权，并发请求会全部通过检查，等于没做。
+    # 判定必须落在落盘之后、写任务表之前；被拒时删掉刚落盘的文件，不留垃圾。
     async with _tasks_lock:
+        if not admission_allowed(_busy_count(), MAX_BUSY_UPLOADS):
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=429,
+                detail="上传任务过多，请稍后重试",
+                headers={"Retry-After": "5"},
+            )
         TASKS[task_id] = {
             "task_id": task_id,
             "status": "pending",

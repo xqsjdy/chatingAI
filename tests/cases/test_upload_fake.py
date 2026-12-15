@@ -17,6 +17,7 @@ import os
 import pytest
 
 import vector_store
+import backend
 
 KNOWN = "RAG（检索增强生成）是一种结合信息检索与大语言模型的技术，让AI基于特定知识库回答问题。"
 # 上溯 2 层到 tests/，再进 test_files/
@@ -186,3 +187,60 @@ def test_upload_bad_pdf_returns_422_not_500(client, monkeypatch):
     assert resp.status_code == 422, \
         f"空 PDF 应返回 422（业务错误），实际 {resp.status_code}: {resp.text!r}"
     assert isinstance(resp.json(), dict) and "detail" in resp.json(), "422 响应需带 detail"
+
+
+@pytest.mark.smoke
+def test_admission_below_cap_allows(client):
+    """准入判定（纯函数）：占用 < 上限 → 放行，不经过网络。"""
+    from backend import admission_allowed, MAX_BUSY_UPLOADS
+
+    assert admission_allowed(0, MAX_BUSY_UPLOADS) is True
+    assert admission_allowed(MAX_BUSY_UPLOADS - 1, MAX_BUSY_UPLOADS) is True
+
+
+@pytest.mark.smoke
+def test_admission_at_cap_rejects(client):
+    """准入判定（纯函数）：占用 == 上限 → 拒绝，不经过网络。"""
+    from backend import admission_allowed, MAX_BUSY_UPLOADS
+
+    assert admission_allowed(MAX_BUSY_UPLOADS, MAX_BUSY_UPLOADS) is False
+    assert admission_allowed(MAX_BUSY_UPLOADS + 1, MAX_BUSY_UPLOADS) is False
+
+
+@pytest.mark.smoke
+def test_upload_rejected_no_file_left(client, tmp_path, monkeypatch):
+    """拒绝路径副作用：构造一次拒绝，断言上传目录没有新增文件。
+
+    占坑数打满到上限后走 /upload（走真实落盘 + 准入判定 + 拒绝），
+    若拒绝时没删刚落盘的 dest_path，tmp_path 里就会多出一个文件。
+    """
+    # 预置 5 个 busy 任务，把占坑数打到上限
+    now = "2026-01-01T00:00:00"
+    for i in range(5):
+        tid = f"seed-busy-{i}"
+        task = {
+            "task_id": tid,
+            "status": "pending",  # busy 状态，占一个坑
+            "filename": f"f{i}.txt",
+            "normalized_name": f"f{i}.txt",
+            "path": str(tmp_path / f"{tid}.txt"),
+            "file_type": "txt",
+            "created_at": now,
+            "updated_at": now,
+            "error": None,
+        }
+        backend.TASKS[tid] = task
+    try:
+        monkeypatch.setattr(backend, "UPLOAD_DIR", tmp_path)
+        before = set(tmp_path.iterdir())
+        resp = client.post(
+            "/upload",
+            files={"file": ("要拒绝.txt", "这里是正文".encode("utf-8"), "text/plain")},
+        )
+        assert resp.status_code == 429, resp.text
+        assert resp.headers.get("retry-after") == "5"
+        after = set(tmp_path.iterdir())
+        assert after == before, f"拒绝后上传目录不应新增文件: {after - before}"
+    finally:
+        for i in range(5):
+            backend.TASKS.pop(f"seed-busy-{i}", None)

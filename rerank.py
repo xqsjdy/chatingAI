@@ -17,8 +17,20 @@ def resolve_model_dir() -> str:
     env = os.environ.get(RERANK_MODEL_DIR_ENV)
     if env:
         return env
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(project_root, "models", "bge-reranker-base")
+    # 锚点法求项目根：从本文件所在目录逐级向上，第一个含 backend.py 的目录即项目根。
+    # 数 dirname 层数的写法（dirname(dirname(__file__))）在文件被移动时会静默算错，
+    # 且测试一旦照抄同一公式会一起绿——改用“找标记文件”的锚点，移动后依然成立。
+    anchor = os.path.abspath(__file__)
+    probe = os.path.dirname(anchor)
+    while True:
+        if os.path.exists(os.path.join(probe, "backend.py")):
+            return os.path.join(probe, "models", "bge-reranker-base")
+        parent = os.path.dirname(probe)
+        if parent == probe:  # 已到磁盘根（父目录==自身），再往上是循环
+            raise RuntimeError(
+                "resolve_model_dir: 从 %r 向上逐级未找到含 backend.py 的项目根，"
+                "请确认 backend.py 与 rerank.py 位于同一仓库。" % anchor)
+        probe = parent
 
 
 # 恒等开关：CI / 测试设 RERANK_DISABLED=1 时，不加载模型，原序截断。

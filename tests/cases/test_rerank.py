@@ -98,10 +98,29 @@ def test_model_dir_defaults_to_project_models(monkeypatch):
     """未设 RERANK_MODEL_DIR 时，默认取项目根下 models/bge-reranker-base。"""
     monkeypatch.delenv("RERANK_MODEL_DIR", raising=False)
     got = rerank.resolve_model_dir()
-    # 需以项目根目录为起点，不能依赖 CWD
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(rerank.__file__)))
-    expected = os.path.join(project_root, "models", "bge-reranker-base")
-    assert got == expected, f"应默认到 {expected}，实际 {got}"
+
+    # 三条断言，均不沿用实现里的推导式：
+    #   1) 落在 project_root/models/bge-reranker-base（以项目根为锚，不依赖 CWD）；
+    #   2) 从返回值向上逐级，必有一个含 backend.py 的项目根——旧实现算到
+    #      E:\models\... 时向上找不到 backend.py，会红；不数 dirname 层数、
+    #      不重算期望值做相等比较，只断言“能找到含 backend.py 的祖先”；
+    #   3) 模型目录在本机真实存在（防“路径算错但断言跟着错”的假绿）。
+    def _upward_find_marker(start, marker):
+        d = start
+        while True:
+            if os.path.exists(os.path.join(d, marker)):
+                return d
+            parent = os.path.dirname(d)
+            if parent == d:  # 到磁盘根仍未命中
+                return None
+            d = parent
+
+    assert got.endswith(os.path.join("models", "bge-reranker-base")), \
+        f"默认应落在 models/bge-reranker-base 下，实际 {got!r}"
+    root = _upward_find_marker(os.path.dirname(got), "backend.py")
+    assert root is not None, \
+        f"从返回值向上未找到含 backend.py 的项目根（当前返回值 {got!r}）"
+    assert os.path.isdir(got), f"解析出的模型目录必须真实存在，实际 {got!r}"
 
 
 @pytest.mark.regression
