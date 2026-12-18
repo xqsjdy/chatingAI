@@ -1,9 +1,3 @@
-"""四段计时：retrieve / rerank / llm / total 写入 timing dict。
-
-只 patch vector_store._store（不 patch _embedding），沿用真实 similarity_search_with_score 主路径；
-rerank 恒等由 conftest 的 RERANK_DISABLED=1 提供。离线确定性，不加载模型、不起服务。
-"""
-
 import pytest
 
 import vector_store
@@ -12,18 +6,21 @@ from langchain_core.documents import Document
 
 
 class _FakeStore:
-    """只实现真实主路径用的 similarity_search_with_score(query, k)。"""
-    def __init__(self):
+    """只实现真实主路径用的 similarity_search_with_score(query, k)。
+
+    pairs 默认给一条 distance=0.1（score=0.9，过阈值 0.5，chunk_index=0→chunk_no=1）；
+    T2 注入两条（0.2/0.3 → score 0.8/0.7，都高于 SIMILARITY_THRESHOLD）。
+    """
+    def __init__(self, pairs=None):
         self.calls = []
+        self.pairs = pairs if pairs is not None else [
+            (Document(page_content="x",
+                      metadata={"chunk_index": 0, "source": "f"}), 0.1),
+        ]
 
     def similarity_search_with_score(self, query, k=0):
         self.calls.append((query, k))
-        # distance=0.1 → score=0.9 > threshold=0.5，能过过滤；chunk_index=0 → chunk_no=1
-        doc = Document(
-            page_content="x",
-            metadata={"chunk_index": 0, "source": "f"},
-        )
-        return [(doc, 0.1)]
+        return list(self.pairs)
 
 
 def _clean_store():
@@ -51,14 +48,26 @@ def test_timing_dict_has_retrieve_and_rerank_ms(monkeypatch):
     assert timing["rerank_ms"] >= 0
 
 
-def test_without_timing_still_works():
-    # T2：不传 timing，向后兼容，不报错、返回 list
-    vector_store._store = None
-    try:
-        result = vector_store.search_relevant_chunks("查询", k=3)
-    finally:
-        _clean_store()
+def test_without_timing_still_works(monkeypatch):
+    # T2：不传 timing，向后兼容，不报错、返回 list。
+    # 职责划分：这里**只验**"不传 timing 时的返回形态"，不再碰"未初始化"——
+    # 未初始化必须抛 VectorStoreNotReady 那条由 test_store_not_init.py 单独覆盖，
+    # 两者分开，不在此处假设旧行为。
+    fake = _FakeStore(pairs=[
+        (Document(page_content="a",
+                  metadata={"chunk_index": 0, "source": "f"}), 0.2),  # score 0.8
+        (Document(page_content="b",
+                  metadata={"chunk_index": 1, "source": "f"}), 0.3),  # score 0.7
+    ])
+    monkeypatch.setattr(vector_store, "_store", fake)
+
+    result = vector_store.search_relevant_chunks("查询", k=3)
+
     assert isinstance(result, list)
+    assert len(result) == 2
+    assert fake.calls
+    # 第一条 score = 1 - 0.2 = 0.8（两条都比 SIMILARITY_THRESHOLD 高，均过过滤）
+    assert abs(result[0]["score"] - 0.8) < 1e-9, f"top1 score 应≈0.8，实际 {result[0]['score']!r}"
 
 
 def test_chat_return_has_all_timing_keys(monkeypatch):

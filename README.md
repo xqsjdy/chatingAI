@@ -259,6 +259,13 @@ uvicorn backend:app --reload --port 8000
 - **端点**：`GET /health`
 - **用途**：存活与就绪探测，返回 `{"status": "ok"}`（启动时在 lifespan 中初始化向量库）。
 
+### 接口变更记录
+
+- `/chat` 与 `/chat/stream` 的响应字段 `sources` → `citations`（旧字段 `sources` 已不再返回）。
+  新字段 `citations` 为数组，每项含 `index`（回答中引用编号，1-based）、`filename`（来源文件规范名，
+  即 `normalized_name`）、`chunk_no`（块号）、`score`（相似度，保留 4 位小数）、`snippet`（块内容前 120 字符）。
+  旧字段 `sources` 为来源路径数组，不含上述结构。客户端如需引用溯源，应改用 `citations`。
+
 ## 自动化测试
 
 ### 一、pytest 功能自动化测试
@@ -324,12 +331,7 @@ python eval/run_eval.py --k 5 --kb <dir>
 
 ### 三、JMeter 接口与性能测试
 
-测试计划位于 `jmeter/chatingAI.jmx`，覆盖接口冒烟、多轮对话、文件上传、CSV 数据驱动、并发压测场景。
-
-```bash
-jmeter -t jmeter/chatingAI.jmx                       # GUI 调试
-jmeter -n -t jmeter/chatingAI.jmx -l result.jtl -e -o jmeter/report   # 命令行 + HTML 报告
-```
+测试报告位于 `tests/jmeter/jmeter_report.png`，覆盖接口冒烟、多轮对话、文件上传、CSV 数据驱动、并发压测场景。
 
 ### 四、测试发现的缺陷（历史）
 

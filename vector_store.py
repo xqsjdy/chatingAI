@@ -229,7 +229,9 @@ def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY
     候选为空时直接返回空列表，不进重排器。
     """
     if _store is None:
-        return []
+        raise VectorStoreNotReady(
+            "向量库未初始化，请先调 init_vector_store；如果你看到的是空列表而不是这个异常，"
+            "说明有地方把这个异常吞了")
     # 候选集固定取 rerank.RERANK_CANDIDATES，不再由 k 决定候选宽度；
     # k 只决定最终 return 的 top_n。
     import rerank

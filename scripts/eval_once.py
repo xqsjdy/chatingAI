@@ -1,10 +1,4 @@
-"""单次评测运行器：在临时目录现场建库，跑 hit@k / 拒答率 / top-1 分布。
-
-必须在 import 任何 torch / sentence_transformers 之前设置两个 OFFLINE 变量，
-否则 sentence-transformers 初始化时会去 huggingface 做网络检查，这台机器到
-hf 不可达（WinError 10060），每次等满超时才继续甚至卡死。服务进程不卡的唯一
-原因是模型已在内存；独立进程必须走离线缓存。
-"""
+# 单次评测运行器
 
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
