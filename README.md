@@ -265,6 +265,9 @@ uvicorn backend:app --reload --port 8000
   新字段 `citations` 为数组，每项含 `index`（回答中引用编号，1-based）、`filename`（来源文件规范名，
   即 `normalized_name`）、`chunk_no`（块号）、`score`（相似度，保留 4 位小数）、`snippet`（块内容前 120 字符）。
   旧字段 `sources` 为来源路径数组，不含上述结构。客户端如需引用溯源，应改用 `citations`。
+- `refused`（布尔，`/chat` 与 `/chat/stream` 都有）：true 表示本轮被可答性判定拒绝，此时 `citations` 为空、正文为固定话术。
+- `reply`（字符串，仅 `/chat/stream` 的 `done` 帧、仅拒答时出现）：与 `/chat` 拒答时的 `reply` 同源同值，前端据此渲染正文。
+- `timing.judge_ms`（数字，判定执行时才有）：可答性判定耗时。`REFUSAL_DISABLED=1` 时该字段不存在，其余字段与接入前一致。
 
 ## 自动化测试
 
@@ -358,14 +361,30 @@ python eval/run_eval.py --k 5 --kb <dir>
   打翻汤烫到顾客赔多少」被判为能答，引用第一百四十八条「赔偿损失」；但该条前提是
   「食品不符合食品安全标准」，服务过失不适用该条。这类判断需要核对条文前提与事实
   是否同构，当前模型做不到，50 条负样本中漏放 1 条。
-- **状态与代价**：这一层目前只在离线评测中验证，**尚未接入服务**——现在线上仍然不拒答。
-  接入后每次问答会多一次模型调用，延迟相应增加。
+- **状态与代价**：判定已接入服务（`backend.py` 的 `_judge_refusal`），线上行为见下节。代价是多一次 LLM 调用：可答提问的实测耗时里，判定占 2.5 秒、重排占 6.6 秒，模型本身只占 4.6 秒。设 `REFUSAL_DISABLED=1` 可完全回退到接入前行为（不加 `judge_ms`，其余字段逐字段一致）。
+- **已知短板**
+  - **前端渲染层没有行为测试**：`tests/cases/test_frontend.py` 全是 HTML 字符串匹配（`assert "xxx" in html`），只能防代码被删，防不住逻辑错误。本项目出现过两种：done 兜底条件永不成立（判空条件撞上永远是 `"AI:"` 的气泡内容）、拼接丢空格（`innerText` 读时规范化行尾空白）。两次都是离线全绿、靠人工截图才发现。渲染结果目前靠人工验收。
+  - **判定器的漏放会在线上真实发生**：离线 50 条负样本漏放 1 条（`id=903`「餐厅服务员打翻汤烫到顾客赔多少」，模型引第 148 条「赔偿损失」判能答，但该条前提是「食品不符合食品安全标准」，不适用服务过失）。接入后这条不再是纸面误差，线上会真的答一个依据不成立的问题。不再为单条样本调提示词——过拟合风险，且没有第三批验证集可用。
+
+#### 线上拒答怎么走
+
+判定按三层短路，前两层不花模型调用：
+
+| 顺序 | 条件                               | 动作       | 代价                            |
+|----|----------------------------------|----------|-------------------------------|
+| 1  | 检索返回空                            | 直接拒      | 0 次 LLM                       |
+| 2  | 检索非空 → GLM-4-Flash 判「这些条文能否直接回答」 | 拒 / 放行   | 1 次 LLM（temperature=0，约 2.5s） |
+| 3  | 判定链路异常（超时 / 非 200 / JSON 解析失败）   | 放行 + 打日志 | 0                             |
+
+放行的档位是 `能答` 与 `能答-按条号映射`（模型把法条条号写进 `blocks` 字段时，用 `_clause_map` 反查回块号）。拒答时正文固定为「根据现有资料，无法回答该问题。」，`citations` 为空、`refused=true`，前端不再渲染「未引用知识库」卡片。
+
+失败策略是 **fail-open**：判定链路不可用时优先保证服务可用——宁可漏放，也不让整条问答链因判定超时而不可用。
 
 ### 三、JMeter 接口与性能测试
 
 测试报告位于 `tests/jmeter/jmeter_report.png`，覆盖接口冒烟、多轮对话、文件上传、CSV 数据驱动、并发压测场景。
 
-### 四、测试发现的缺陷（历史）
+### 四、测试发现的缺陷
 
 测试过程发现并修复的多处缺陷：
 
@@ -373,6 +392,16 @@ python eval/run_eval.py --k 5 --kb <dir>
 2. **边界值**：空消息未做业务校验，新增非空校验返回 400。
 3. **多轮上下文缺陷（P0）**：原 `sessions[...][-10:]` 截断会把首位的 system 消息挤出窗口且截断在不成对位置；改为「始终保留 system + 最近 5 轮成对问答」，以 `tests/cases/test_rag_context.py` 锁定。
 4. **空块误删**：`store_chunks([], ...)` 若走差集删除会删掉同 source 全部旧块；已加空块短路返回 `(0, 0)`。
+5. **引用越界**：引用区间跨度超过 50 时整段引用被丢弃；加 `_RANGE_SPAN_CAP = 50` 上限，越界编号进 `out_of_range`，其余照常返回。
+6. **计时口径**：`llm_ms` 与 `total_ms` 写的是同一个表达式，把检索、重排、判定约 9 秒也算进 LLM（实测 14675ms 里 LLM 仅 4555ms）；改为独立锚点，并以「慢检索下 `total_ms - llm_ms >= 100`」锁定。
+7. **检索层静默返回空**：`search_relevant_chunks` 在 `_store is None` 时 `return []`，与「库里没内容」不可区分；改为抛 `VectorStoreNotReady`，以 `tests/cases/test_store_not_init.py` 锁定（红证 `DID NOT RAISE`）。
+8. **拒答正文空白**：`/chat/stream` 拒答只发一个不带正文的 `done` 帧，前端正文只认 `delta`；done 帧补 `reply`，前端以 `receivedDelta` 判据兜底。
+9. **前端兜底判据失效**：气泡初始内容是 `"AI: "`，`innerText` 读取时规范化行尾空白，`innerText.trim() === ""` 永不成立；拼接改用 `textContent`，配套 `white-space: pre-wrap`。
+10. **CI 门禁失效**：`pytest -m "smoke or regression"` 覆盖了 `pytest.ini` 里的 `-m "not e2e"`，105 条只跑 21 条；改为全量 `pytest -v --tb=short`，删掉 nightly job。
+11. **依赖缺失**：`requirements.txt` 漏 `python-multipart` 等，CI 首次真跑即 `RuntimeError`；已补齐。
+12. **重排模型路径硬编码**：`dirname(dirname(abspath(__file__)))` 多算一层，测试沿用同一错误公式所以一起绿；改为锚点法（从 `rerank.py` 逐级向上，第一个含 `backend.py` 的目录即项目根）。
+13. **孤立 assistant 打头**：窗口起点算错，首条对话消息变成被污染的 assistant；`_start_of_last_user_window` 改为数够取该 user 的索引。
+14. **报告与代码不符**：有一次报告称已修日志截断，代码实际未改；补 `capsys` 三条断言后首跑即红。
 
 ## 注意事项
 
