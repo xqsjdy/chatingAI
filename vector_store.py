@@ -27,6 +27,13 @@ DEFAULT_PERSIST_DIR = "./chroma_db"
 _store = None
 _store_dir = None
 
+# 嵌入模型就绪状态（预热专用）：_embeddings 持有 init 构造的实例，
+# _embed_ready 在 warm_embedding() 真正跑过一次 embed_query 后才置真（触发真实加载）。
+# 全部 best-effort：加载失败只留日志/计数，不许让 init 失败。
+_embeddings = None
+_embed_ready = False
+_embed_load_ms = 0.0
+
 
 class VectorStoreNotReady(RuntimeError):
     """向量库尚未初始化即被访问时抛出。"""
@@ -71,9 +78,43 @@ def get_store():
     return _store
 
 
+PREWARM_TEXT = "预热"
+
+
+def warm_embedding() -> bool:
+    """预热嵌入模型：跑一次固定短句的 embed_query，把模型加载时间挪到 init 档。
+
+    best-effort：任何失败只打日志并返回 False，绝不抛异常、绝不让 init 失败。
+    成功则记录加载耗时，并将 _embed_ready 置 True（rerank_stats 暴露）。
+    延迟加载：模型对象在 init 时构造但不下载，真正加载发生在首次 embed_query。
+    """
+    global _embed_ready, _embed_load_ms
+    if _embeddings is None:
+        return False
+    try:
+        t0 = time.perf_counter()
+        _embeddings.embed_query(PREWARM_TEXT)
+        _embed_load_ms = (time.perf_counter() - t0) * 1000
+        _embed_ready = True
+        print(f"[warm] embedding 就绪 load_ms={_embed_load_ms:.1f}")
+        return True
+    except Exception as e:
+        print(f"[warm] embedding 预热失败，跳过（best-effort）: {type(e).__name__}: {str(e)[:120]}")
+        return False
+
+
+def embedding_stats() -> dict:
+    """嵌入模型就绪状态（供 rerank_stats 暴露）：ready / load_ms。"""
+    return {"ready": _embed_ready, "load_ms": _embed_load_ms}
+
+
 def init_vector_store(persist_dir: str = None):
-    """初始化向量库（幂等）。传入新 persist_dir 会重新加载，模型对象复用。"""
-    global _store, _store_dir
+    """初始化向量库（幂等）。传入新 persist_dir 会重新加载，模型对象复用。
+
+    初始化成功后触发一次模型预热（best-effort）：嵌入模型与重排器各一次，
+    各打一条带耗时的日志。两处失败都只打日志，绝不抛异常——预热失败不允许拖垮 init。
+    """
+    global _store, _store_dir, _embeddings
     persist_dir = persist_dir or os.getenv("KB_DIR", DEFAULT_PERSIST_DIR)
 
     # 已初始化且目录未变时直接复用，避免重复加载 95MB 模型
@@ -96,14 +137,25 @@ def init_vector_store(persist_dir: str = None):
 
     _store = vs
     _store_dir = persist_dir
+    _embeddings = embeddings
+
+    # 预热只在 init 成功路径触发，不进模块 import（否则 CI / eval 一 import 就加载模型）。
+    # 两处都 best-effort：失败只打日志，不许让 init 失败。
+    warm_embedding()
+    import rerank
+    rerank.warm_reranker()
+
     return _store
 
 
 def reset_store():
     """清空全局 store 引用（不销毁底层模型对象），测试隔离用。"""
-    global _store, _store_dir
+    global _store, _store_dir, _embeddings, _embed_ready, _embed_load_ms
     _store = None
     _store_dir = None
+    _embeddings = None
+    _embed_ready = False
+    _embed_load_ms = 0.0
 
 
 def _chunk_hash(source: str, idx: int, chunk: str) -> str:

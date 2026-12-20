@@ -5,6 +5,13 @@ import os
 import pytest
 
 import rerank
+import vector_store
+
+# 预热测试需要真实 init_vector_store：conftest 的 session 级 engine 会把
+# vector_store.init_vector_store 换成 no-op，好让 Client 用例不加载 95MB 模型。
+# 但预热是 init 成功路径的一部分，测试它必须走真实实现。在模块 import 时（早于
+# 任何 session fixture 实例化）捕获真实函数，测试内用 monkeypatch 还原后再调。
+_REAL_INIT = vector_store.init_vector_store
 
 
 @pytest.fixture
@@ -123,6 +130,81 @@ def test_model_dir_defaults_to_project_models(monkeypatch):
 
 
 @pytest.mark.regression
+def test_init_warms_embedding_and_reranker(monkeypatch, tmp_path):
+    """init_vector_store 成功路径要触发两种预热：嵌入模型一次 embed_query、重排器一次 get_encoder。
+
+    模型全部 mock 构造器，CI 真加载要 5s 会拖死测试、且可能联网——禁止真加载。
+    断言各自预热入口真的被调过：
+      - 嵌入模型：mock vector_store.HuggingFaceEmbeddings 构造器（含 embed_query 计数），
+        init 内部构造的对象就是它，不会再触真实模型；
+      - 重排器：mock sentence_transformers.CrossEncoder 构造器（_load_encoder 通过
+        `from sentence_transformers import CrossEncoder` 取这个名字），get_encoder 首次进
+        _load_encoder 拿到假编码器；再清 RERANK_DISABLED，让 warm_reranker 真走到 get_encoder。
+    """
+    calls = {"embed": 0, "crossencoder_new": 0, "ce_predict": 0}
+
+    class _FakeCE:
+        def __init__(self, *a, **k):
+            calls["crossencoder_new"] += 1
+            self.model = _FakeModel()
+        def predict(self, pairs, **k):
+            calls["ce_predict"] += 1
+            return [1.0] * len(pairs)
+
+    class _FakeModel:
+        def parameters(self):
+            class _Iter:
+                def __next__(self):
+                    return _FakeParam()
+            return _Iter()
+
+    class _FakeParam:
+        device = "cpu"
+
+    class _FakeEmbed:
+        def embed_query(self, text, **k):
+            calls["embed"] += 1
+            return [0.1] * 512
+
+    import sentence_transformers as st
+    monkeypatch.setattr(st, "CrossEncoder", _FakeCE)
+
+    import vector_store
+    # 关掉 RERANK_DISABLED：预热要真走到 get_encoder→_load_encoder，DISABLED 下会 raise 短路。
+    monkeypatch.setattr(rerank, "RERANK_DISABLED", False)
+    # 清掉可能的残留真模型，确保 get_encoder 首次会走 _load_encoder 构造假编码器。
+    rerank._encoder = None
+    rerank._loaded = False
+    rerank._load_ms = 0.0
+    # mock 模型构造器本体（含 embed_query 计数），禁止真加载。
+    monkeypatch.setattr(vector_store, "HuggingFaceEmbeddings", lambda **kw: _FakeEmbed())
+    monkeypatch.setattr(vector_store, "Chroma", lambda **kw: object())
+    # conftest 的 engine（session）把 init_vector_store 换成了 no-op，还原成真实实现，
+    # 否则 init 不会触发任何预热、三条断言全假红。
+    monkeypatch.setattr(vector_store, "init_vector_store", _REAL_INIT)
+
+    vector_store.reset_store()
+    monkeypatch.setenv("KB_DIR", str(tmp_path))
+    vector_store.init_vector_store()
+
+    # 两种预热都在 init 成功路径被触发
+    assert calls["embed"] >= 1, "init 后嵌入模型必须被预热触发（一次 embed_query）"
+    assert calls["crossencoder_new"] >= 1, "init 后重排器必须被预热触发（get_encoder→_load_encoder）"
+    assert calls["ce_predict"] >= 1, "预热里必须真的跑过一次 predict"
+    # 就绪状态暴露：rerank 侧 loaded / load_ms；嵌入侧 ready。
+    stats = rerank.rerank_stats()
+    assert stats["loaded"] is True
+    assert stats["load_ms"] >= 0
+    assert stats["embedding"]["ready"] is True, "rerank_stats 必须暴露嵌入模型就绪状态"
+
+    vector_store.reset_store()
+    # 复位预热态，避免污染后续用例。
+    rerank._loaded = False
+    rerank._load_ms = 0.0
+    vector_store._embed_ready = False
+    vector_store._embed_load_ms = 0.0
+
+
 def test_model_dir_exists_on_disk():
     """模型目录存在性：本机已下载重排模型才真正断言，否则 skip。
 

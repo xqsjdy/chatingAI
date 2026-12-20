@@ -1,6 +1,7 @@
 # 重排层：在向量检索 top-N 候选上做 cross-encoder 重排。
 
 import os
+import time
 
 # 重排模型目录的环境变量名：优先于默认值，便于换机器不写死路径。
 RERANK_MODEL_DIR_ENV = "RERANK_MODEL_DIR"
@@ -45,6 +46,14 @@ MAX_SEQ_TOKENS = 510
 _encoder = None
 _warn_count = 0
 
+# 预热状态：_loaded 在 warm_reranker() 成功触发 get_encoder() 后置 True；
+# _load_ms 记录那次触发包含的模型加载耗时（首次 get_encoder 同时是 load）。
+_loaded = False
+_load_ms = 0.0
+
+
+PREWARM_TEXT = "预热"
+
 
 def _load_encoder():
     """加载 CrossEncoder 到 CPU"""
@@ -58,6 +67,28 @@ def _load_encoder():
     assert str(next(ce.model.parameters()).device) == "cpu", "reranker 必须在 CPU 上运行"
     _encoder = ce
     return ce
+
+
+def warm_reranker() -> bool:
+    """预热重排器：触发 get_encoder() 完成真实模型加载，把 load 时间挪出首个请求。
+
+    best-effort：任何失败只打日志并返回 False，绝不抛异常、绝不让 init 失败。
+    成功则记录本次加载耗时，并置 _loaded=True（rerank_stats 暴露）。
+    RERANK_DISABLED 下 get_encoder 会 raises —— 这里按 best-effort 吞掉打日志。
+    """
+    global _loaded, _load_ms
+    try:
+        # 计时必须覆盖 get_encoder()：首次调用里才是 load（_load_encoder → CrossEncoder 构造）。
+        t0 = time.perf_counter()
+        enc = get_encoder()
+        _load_ms = (time.perf_counter() - t0) * 1000
+        enc.predict([(PREWARM_TEXT, PREWARM_TEXT)], batch_size=1)
+        _loaded = True
+        print(f"[warm] reranker 就绪 load_ms={_load_ms:.1f}")
+        return True
+    except Exception as e:
+        print(f"[warm] reranker 预热失败，跳过（best-effort）: {type(e).__name__}: {str(e)[:120]}")
+        return False
 
 
 def get_encoder():
@@ -109,5 +140,20 @@ def rerank(query: str, chunks: list, top_n: int) -> list:
 
 
 def rerank_stats() -> dict:
-    """诊断辅助：本次进程里超长守卫命中的次数。"""
-    return {"warn_count": _warn_count}
+    """诊断辅助：重排器加载状态 + 嵌入模型就绪状态。
+
+    - loaded / load_ms：重排器是否已预热加载、那次加载耗时（预热进 init 后，
+      首个请求的 rerank_ms 不再被 3.8s 模型加载污染，这是稳态读数的来源保证）。
+    - warn_count：本次进程里超长守卫命中的次数。
+    - embedding：嵌入模型就绪状态（ready / load_ms），来自 vector_store.warm_embedding。
+      延迟 import：vector_store 在函数内引 rerank（search_relevant_chunks 里局部 import），
+      这里反向取 embedding 状态同样延迟，不形成顶层循环依赖。
+    """
+    import vector_store
+
+    return {
+        "loaded": _loaded,
+        "load_ms": _load_ms,
+        "warn_count": _warn_count,
+        "embedding": vector_store.embedding_stats(),
+    }
