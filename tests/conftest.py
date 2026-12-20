@@ -11,8 +11,7 @@ from fastapi.testclient import TestClient
 import vector_store
 import backend
 
-# 让测试可 import eval 模块（run_eval 等纯逻辑，供 wilson/clamp/选档 单测）
-# run_eval 使用与生产相同的 sys.path 技巧（把项目根挂进 path），这里把 eval/ 也挂上。
+
 _EVAL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval")
 if _EVAL_DIR not in sys.path:
     sys.path.insert(0, _EVAL_DIR)
@@ -113,6 +112,10 @@ def client(engine, request):
         lambda *a, **k: [{"content": "检索到的参考内容。", "source": "test_doc.txt",
                          "chunk_no": 1, "score": 0.91}],
     )
+    # 可答性判定接入后，走 /chat 的既有用例默认判定「能答」= 不拒答、照常生成。
+    # 不注入的话 107 条会打真实 GLM 判定 API；本文件所有用例共享此默认，
+    # 需要验证拒答路径的用例在各自函数内 monkeypatch 覆盖 _judge_core。
+    mp.setattr(backend, "_judge_core", lambda q, retrieved: False)
     request.addfinalizer(mp.undo)
     with TestClient(backend.app, raise_server_exceptions=False) as c:
         yield c

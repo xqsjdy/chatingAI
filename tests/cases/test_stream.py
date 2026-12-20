@@ -12,6 +12,7 @@ import backend
 
 from backend import _chat_stream_gen, call_llm_stream
 
+import time
 
 @pytest.fixture(autouse=True)
 def _clean_sessions():
@@ -58,15 +59,19 @@ def test_call_llm_stream_yields_deltas(monkeypatch):
 
 def test_chat_stream_gen_event_sequence(monkeypatch):
     """T1：3 个 delta + 1 个 done；done 带 citations/timing/citation_diag；
-    timing 有 first_token_ms 和 total_ms。"""
+    timing 有 first_token_ms 和 total_ms。
+    判空检索后走真实生成路径，检索必须非空（空检索已改直拒答）；judge 置能答。"""
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
     monkeypatch.setattr(
         backend, "call_llm_stream",
         lambda msgs, timing=None: iter(["你", "好", "！"]))
     monkeypatch.setattr(
         backend.vector_store, "search_relevant_chunks",
         lambda q, k=3, timing=None: (timing.update(
-            retrieve_ms=1.0, rerank_ms=0.5), [])[1]
-        if timing is not None else [])
+            retrieve_ms=1.0, rerank_ms=0.5),
+            [{"content": "参考内容", "source": "t.txt", "chunk_no": 1, "score": 0.9}])[1]
+        if timing is not None else [{"content": "参考内容", "source": "t.txt",
+                                     "chunk_no": 1, "score": 0.9}])
 
     req = backend.ChatRequest(session_id="s1", message="问题")
     events = list(_chat_stream_gen(req))
@@ -84,16 +89,19 @@ def test_chat_stream_gen_event_sequence(monkeypatch):
 
 
 def test_stream_midway_error_rolls_back_history(monkeypatch):
-    """T3：生成器中途抛异常 → 仅 1 个 error 事件、无 done、sessions 无孤立 assistant。"""
+    """T3：生成器中途抛异常 → 仅 1 个 error 事件、无 done、sessions 无孤立 assistant。
+    判空检索后：要走真实生成路径必须检索非空 + judge 能答，才能进入 call_llm_stream。"""
 
     def _flaky(msgs, timing=None):
         yield "第一段"
         raise RuntimeError("中途断流")
 
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
     monkeypatch.setattr(backend, "call_llm_stream", _flaky)
     monkeypatch.setattr(
         backend.vector_store, "search_relevant_chunks",
-        lambda q, k=3, timing=None: [])
+        lambda q, k=3, timing=None: [{"content": "参考内容", "source": "t.txt",
+                                      "chunk_no": 1, "score": 0.9}])
 
     req = backend.ChatRequest(session_id="s1", message="问题")
     events = list(_chat_stream_gen(req))
@@ -111,14 +119,16 @@ def test_stream_midway_error_rolls_back_history(monkeypatch):
 
 def test_chat_stream_endpoint_sse(monkeypatch):
     """T4：TestClient 打 /chat/stream，200 + content-type 含 text/event-stream，
-    响应体第一个事件是 delta。"""
+    响应体第一个事件是 delta。判空检索后检索非空 + judge 能答才走生成。"""
     backend.sessions.clear()
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
     monkeypatch.setattr(
         backend, "call_llm_stream",
         lambda msgs, timing=None: iter(["你", "好"]))
     monkeypatch.setattr(
         backend.vector_store, "search_relevant_chunks",
-        lambda q, k=3, timing=None: [])
+        lambda q, k=3, timing=None: [{"content": "参考内容", "source": "t.txt",
+                                       "chunk_no": 1, "score": 0.9}])
 
     client = TestClient(backend.app)
     resp = client.post("/chat/stream", json={
@@ -129,3 +139,53 @@ def test_chat_stream_endpoint_sse(monkeypatch):
     body = resp.text
     assert "event: delta" in body
     assert "event: done" in body
+
+def test_llm_ms_excludes_pre_llm_stages(monkeypatch):
+    """llm_ms 只能覆盖 LLM 段；曾与 total_ms 同锚，把检索/重排/判定都算进了 LLM。"""
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
+    monkeypatch.setattr(backend, "call_llm_stream",
+                        lambda msgs, timing=None: iter(["好"]))
+
+    def _slow_search(q, k=3, timing=None):
+        time.sleep(0.15)
+        return [{"content": "参考内容", "source": "t.txt",
+                 "chunk_no": 1, "score": 0.9}]
+
+    monkeypatch.setattr(backend.vector_store, "search_relevant_chunks", _slow_search)
+
+    events = list(_chat_stream_gen(
+        backend.ChatRequest(session_id="ts_llmms", message="问题")))
+    done = json.loads(
+        [e for e in events if e.startswith("event: done")][0].split("data: ", 1)[1])
+
+    gap = done["timing"]["total_ms"] - done["timing"]["llm_ms"]
+    assert gap >= 100, f"llm_ms 把检索时间算进去了，gap={gap}"
+
+    events = list(_chat_stream_gen(
+        backend.ChatRequest(session_id="ts_total", message="问题")))
+    done = json.loads(
+        [e for e in events if e.startswith("event: done")][0].split("data: ", 1)[1])
+
+    assert done["timing"]["total_ms"] >= 2000.0, \
+        f"total_ms 必须覆盖检索+重排，actual={done['timing']['total_ms']}"
+
+def test_llm_ms_excludes_pre_llm_stages(monkeypatch):
+    """llm_ms 只能覆盖 LLM 段；曾与 total_ms 同锚，把检索/重排/判定都算进了 LLM。"""
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
+    monkeypatch.setattr(backend, "call_llm_stream",
+                        lambda msgs, timing=None: iter(["好"]))
+
+    def _slow_search(q, k=3, timing=None):
+        time.sleep(0.15)                      # 模拟检索/重排真实耗时
+        return [{"content": "参考内容", "source": "t.txt",
+                 "chunk_no": 1, "score": 0.9}]
+
+    monkeypatch.setattr(backend.vector_store, "search_relevant_chunks", _slow_search)
+
+    events = list(_chat_stream_gen(
+        backend.ChatRequest(session_id="ts_llmms", message="问题")))
+    done = json.loads(
+        [e for e in events if e.startswith("event: done")][0].split("data: ", 1)[1])
+
+    gap = done["timing"]["total_ms"] - done["timing"]["llm_ms"]
+    assert gap >= 100, f"llm_ms 把检索时间算进去了，gap={gap}"

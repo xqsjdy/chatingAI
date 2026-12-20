@@ -7,7 +7,7 @@
         body { font-family: Arial; max-width: 600px; margin: 0 auto; padding: 20px; }
         #chat-box { border: 1px solid #ccc; height: 400px; overflow-y: auto; padding: 10px; margin-bottom: 10px; }
         .user { text-align: right; color: blue; margin: 5px; }
-        .bot { text-align: left; color: green; margin: 5px; }
+        .bot { text-align: left; color: green; margin: 5px; white-space: pre-wrap;}
         #input-area { display: flex; }
         #message-input { flex: 1; padding: 8px; }
         button { padding: 8px 16px; }
@@ -43,8 +43,9 @@
             const chatBox = document.getElementById("chat-box");
             const botDiv = document.createElement("div");
             botDiv.className = "bot";
-            botDiv.innerText = "AI: ";
+            botDiv.textContent = "AI: ";
             chatBox.appendChild(botDiv);
+            const state = { receivedDelta: false };
             chatBox.scrollTop = chatBox.scrollHeight;
 
             const response = await fetch("http://localhost:8000/chat/stream", {
@@ -55,7 +56,7 @@
 
             // resp.ok 为 false → 直接显示请求失败，不进流
             if (!response.ok) {
-                botDiv.innerText = "AI: 请求失败 (HTTP " + response.status + ")";
+                botDiv.textContent = "AI: 请求失败 (HTTP " + response.status + ")";
                 return;
             }
 
@@ -74,16 +75,16 @@
                 while ((idx = buf.indexOf("\n\n")) !== -1) {
                     const event = buf.slice(0, idx);
                     buf = buf.slice(idx + 2);
-                    handleStreamEvent(event, botDiv);
+                    handleStreamEvent(event, botDiv, state);
                 }
             }
             // 最后一段可能没有结尾空行
             if (buf.trim()) {
-                handleStreamEvent(buf, botDiv);
+                handleStreamEvent(buf, botDiv, state);
             }
         }
 
-        function handleStreamEvent(event, botDiv) {
+                function handleStreamEvent(event, botDiv, state) {
             if (!event.startsWith("event: ")) return;
             const nl = event.indexOf("\n");
             const name = event.slice("event: ".length, nl).trim();
@@ -92,19 +93,26 @@
             const data = JSON.parse(dataLine.slice("data: ".length));
 
             if (name === "delta") {
-                botDiv.innerText += data.text;
+                state.receivedDelta = true;
+                botDiv.textContent += data.text;
                 botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
             } else if (name === "done") {
-                // 引用卡片 + 用时只在 done 阶段渲染
+                // 兜底写正文：以"本轮是否收到过 delta"为判据，与气泡里的 "AI: " 前缀、空白字符、占位节点无关；写入用追加，保留前缀。
+                if (!state.receivedDelta && data.reply) {
+                    botDiv.textContent += data.reply;
+                }
+                // 引用卡片 + 用时只在 done 阶段渲染；refused=真时正文已说清，不再挂"未引用"卡片（噪音），用时照常显示。
                 const ref = document.createElement("div");
                 ref.style.marginTop = "4px";
                 ref.style.fontSize = "12px";
-                renderCitations(ref, data.citations);
+                if (!data.refused) {
+                    renderCitations(ref, data.citations);
+                }
                 renderTiming(ref, data.timing);
                 botDiv.parentElement.appendChild(ref);
                 botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
             } else if (name === "error") {
-                botDiv.innerText += "\n[错误] " + data.detail;
+                botDiv.textContent += "\n[错误] " + data.detail;
                 botDiv.parentElement.scrollTop = botDiv.parentElement.scrollHeight;
             }
         }

@@ -214,8 +214,7 @@ def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY
 
     timing 为 None 时零成本路径，什么都不写；
     retrieve_ms = 向量检索（含 query embedding）+ threshold 过滤与组装；
-    rerank_ms = rerank.rerank 前后。early return 不写 timing。
-
+        early return 也写 timing：retrieve_ms 取实际已耗，rerank_ms 记 0.0
     chunk_no = metadata["chunk_index"] + 1（库里 0 起，用户看到"第 N 块"从 1 起）。
     用下标取，不给默认值：老块缺 chunk_index 无法溯源，默认值会让所有老块
     都显示"第 1 块"，全是错的还不报错。缺键直接抛错，提示删库重建。
@@ -256,6 +255,9 @@ def search_relevant_chunks(query: str, k: int = 3, threshold: float = SIMILARITY
             "score": score,
         })
     if not results:
+        if timing is not None:
+            timing["retrieve_ms"] = (t1 - t0) * 1000
+            timing["rerank_ms"] = 0.0  # 重排被跳过，显式写 0.0：字段缺失有歧义
         return []
     t2 = time.perf_counter()
     ranked = rerank.rerank(query, results, top_n=k)

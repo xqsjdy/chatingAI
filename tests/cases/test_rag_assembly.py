@@ -50,21 +50,35 @@ def test_system_contains_retrieved_source(client, engine):
 
 
 @pytest.mark.smoke
-def test_system_not_found_branch_when_no_retrieval(client, engine, monkeypatch):
-    """检索为空：mock search 返回 []，system 必须走“未找到相关资料”分支与措辞。"""
-    engine.calls.clear()
-    backend.reset_store()
-    # 本轮临时让检索返回空（function 级覆盖，脱离 client/engine 的固定返回）
-    monkeypatch.setattr(vector_store, "search_relevant_chunks", lambda *a, **k: [])
+def test_retrieval_empty_stream_refuses(monkeypatch):
+    """空检索 × 流式：/chat/stream 拒答 → 只发一个 done（reply=固定话术、refused=true、
+    citations 空），不发 delta，不调生成模型。空检索在 _judge_refusal 直接短路拒答，
+    不花一次判定。非流式 /chat 侧已有 test_refusal 的对应用例，此处只负责流式链。"""
+    import json as _json
+    from fastapi.testclient import TestClient
+    import answerability as _ans
 
-    resp = client.post("/chat", json={"session_id": "asm_b", "message": "库里没有的问题"})
+    backend.sessions.clear()
+    llm_calls = []
+    monkeypatch.setattr(backend, "call_llm_stream",
+                        lambda msgs, timing=None: (llm_calls.append(msgs), iter([]))[1])
+    monkeypatch.setattr(backend.vector_store, "search_relevant_chunks",
+                        lambda *a, **k: [])
+
+    client = TestClient(backend.app)
+    resp = client.post("/chat/stream", json={
+        "session_id": "asm_stream_empty", "message": "库里没有的问题"})
     assert resp.status_code == 200, resp.text
+    body = resp.text
+    assert body.count("event: delta") == 0, "空检索拒答不发 delta"
+    assert body.count("event: done") == 1, "空检索拒答只发一个 done"
+    assert llm_calls == [], "空检索拒答不调生成模型"
 
-    sys_msg = engine.calls[-1][0]
-    content = sys_msg["content"]
-    assert "未检索到" in content or "未在知识库中找到" in content, \
-        f"检索为空时应走未找到分支，actual={content[:50]}"
-    assert "不得编造" in content, "即使无资料也必须保留不得编造约束"
+    done = [ln for ln in body.splitlines() if ln.startswith("data: ")][0]
+    data = _json.loads(done[len("data: "):])
+    assert data["refused"] is True
+    assert data["citations"] == []
+    assert data["reply"] == _ans.REFUSAL_MESSAGE
 
 
 @pytest.mark.smoke
@@ -204,7 +218,7 @@ def test_wilson_clamp_only_guards_float_extremes():
     同时 clamp 后结果必须落在 [0,1]。
     """
     def raw_wilson(success, n, z=1.96):
-        """未 clamp 的原始公式（复现，供对比）。"""
+        """未 clamp 的原始公式"""
         if n == 0:
             return 0.0, 0.0
         p = success / n

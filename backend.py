@@ -22,6 +22,7 @@ from typing import List, Dict
 import requests
 
 import vector_store
+import answerability
 
 load_dotenv()
 
@@ -79,6 +80,15 @@ _http_session = requests.Session()
 # 语义：送入 LLM 的消息中，user 消息条数 == min(该会话累计 user 轮数, MAX_TURNS)。
 # 即最多保留最近 MAX_TURNS 轮问答 + 当前这一轮问题；system 恒在最前并被重建。
 MAX_TURNS = 5
+
+# 可答性判定开关：REFUSAL_DISABLED=1 时不做判定，行为与接入前完全一致。
+# 注意：运行时读 env（测试用 monkeypatch.setenv 在用例内生效），不能在 import 时固化。
+def _refusal_disabled() -> bool:
+    return os.environ.get("REFUSAL_DISABLED") == "1"
+
+
+# 拒答固定话术（行为契约：不许改，来自共享判定模块）。
+REFUSAL_MESSAGE = answerability.REFUSAL_MESSAGE
 
 
 class ChatRequest(BaseModel):
@@ -228,6 +238,43 @@ def _sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _judge_core(question: str, retrieved: list) -> bool:
+    """LLM 判定调用（检索块规整 + 送共享判定器）。返回 True 表示拒答。
+
+    只处理非空检索（空检索在 _judge_refusal 已直接拒答）；这里 blocks 恒非空。
+    调用共享 answerability 走同一提示词/同一传输，线上与评测数字才能对齐。
+    """
+    blocks = [answerability.as_block(x) for x in retrieved]
+    # 不可达防御：空检索在 _judge_refusal 已短路（先于本函数返回 True），这里只防本函数被直接调用。
+    if not blocks:
+        return True
+    verdict, _refs, _reason, _raw = answerability.call_llm_judge(question, blocks)
+    if verdict == answerability.PARSE_FAIL:
+        # 契约：JSON 解析不了 → 放行，但必须留一条日志。
+        print("可答性判定：JSON 解析失败，放行过一票")
+    return answerability.should_refuse_verdict(verdict)
+
+
+def _judge_refusal(question: str, retrieved: list) -> bool:
+    """可答性判定总入口：返回 True 表示应拒答（不调生成模型）。
+
+    REFUSAL_DISABLED=1：不判定，恒 False，行为与接入前完全一致。
+    空检索 → 直接拒答（不花一次 LLM 判定）：库内无可用资料就是不可答，
+    与 eval 的「第一道（免费）」一致——检索返回空即判拒，不进生成。
+    其余判定失败（超时 / HTTP 非 200 / JSON 解析不了）→ 放行（False），照常生成，判定链路不可用时保证服务可用性优先。
+    """
+    if _refusal_disabled():
+        return False
+    if not retrieved:
+        return True
+    try:
+        return _judge_core(question, retrieved)
+    except Exception as e:
+        # 判定链路不可用 → 放行，保证服务可用性优先；只留日志。
+        print(f"可答性判定失败，放行：{type(e).__name__}: {str(e)[:200]}")
+        return False
+
+
 def _chat_stream_gen(req: ChatRequest):
     """同步生成器：产出 SSE 事件序列，事件顺序见规格。
 
@@ -245,6 +292,26 @@ def _chat_stream_gen(req: ChatRequest):
         retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
     except Exception as e:
         yield _sse("error", {"detail": str(e)})
+        return
+
+    # 可答性判定：在打开 SSE 之前完成（此时尚未 yield 任何帧）。
+    # 复用已有检索结果，不二次检索；拒答 → 只发一个 done 帧，不发任何 delta。
+    t_judge_start = time.perf_counter()
+    refused = _judge_refusal(user_msg, retrieved)
+    if not _refusal_disabled():
+        # 判定确实执行过才记耗时；REFUSAL_DISABLED 下 timing 保持与接入前逐字段一致。
+        timing["judge_ms"] = (time.perf_counter() - t_judge_start) * 1000
+    if refused:
+        timing["llm_ms"] = 0.0
+        timing["total_ms"] = (time.perf_counter() - t_stream_start) * 1000
+        # 拒答帧字段集合必须与 /chat 拒答对齐（除 timing 数值）：citations/citation_diag/refused 一个不少，且 reply 与 /chat 同值同源
+        yield _sse("done", {
+            "citations": [],
+            "timing": timing,
+            "citation_diag": parse_citations(REFUSAL_MESSAGE, max_index=0)[1],
+            "refused": True,
+            "reply": REFUSAL_MESSAGE,
+        })
         return
 
     numbered_blocks = []
@@ -277,6 +344,7 @@ def _chat_stream_gen(req: ChatRequest):
     parts = []
     first_token_ms = None
     try:
+        t_llm_start = time.perf_counter()
         for chunk in call_llm_stream(messages_for_llm, timing=timing):
             if first_token_ms is None:
                 first_token_ms = (time.perf_counter() - t_stream_start) * 1000
@@ -292,7 +360,7 @@ def _chat_stream_gen(req: ChatRequest):
     hist.append({"role": "assistant", "content": reply})
     t_end = time.perf_counter()
     timing["first_token_ms"] = first_token_ms or 0.0
-    timing["llm_ms"] = (t_end - t_stream_start) * 1000
+    timing["llm_ms"] = (t_end - t_llm_start) * 1000
     timing["total_ms"] = (t_end - t_stream_start) * 1000
     indices, diag = parse_citations(reply, max_index=len(retrieved))
     citations = build_citations(reply, retrieved, indices)
@@ -318,14 +386,9 @@ def _busy_count():
     return sum(1 for t in TASKS.values() if t.get("status") in _BUSY_STATUSES)
 
 
-
-
-
-
 def admission_allowed(busy: int, cap: int) -> bool:
     """准入判定（纯函数，可离线测）：占用严格小于上限才放行；busy == cap 拒绝。"""
     return busy < cap
-
 
 
 async def _set_status(task_id: str, status: str, **extra) -> None:
@@ -368,7 +431,7 @@ async def _process_task(task_id: str) -> None:
                 vector_store.store_chunks, chunks, t["normalized_name"])
             await _set_status(task_id, "ready", added=added, removed_old=removed_old)
     except CancelledError as e:
-        # 任务取消：先写终态（否则占坑永不释放、队列卡死），写完后要重新抛出——
+        # 任务取消：先写终态，写完后要重新抛出
         # 取消必须向上传播，不能吞成 failed；写终态本身若再出错则吞掉，不让兜底掩盖取消。
         try:
             await _set_status(task_id, "failed",
@@ -631,6 +694,24 @@ def chat(req: ChatRequest):
     timing = {}
 
     retrieved = vector_store.search_relevant_chunks(user_msg, k=3, timing=timing)
+
+    # 可答性判定：检索之后、生成之前，复用已有检索结果，不二次检索。
+    # 拒答 → 不调生成模型，citations 空、refused=true，回固定话术。
+    t_judge_start = time.perf_counter()
+    refused = _judge_refusal(user_msg, retrieved)
+    if not _refusal_disabled():
+        # 判定确实执行过才记耗时；REFUSAL_DISABLED 下 timing 保持与接入前逐字段一致。
+        timing["judge_ms"] = (time.perf_counter() - t_judge_start) * 1000
+    if refused:
+        timing["llm_ms"] = 0.0
+        timing["total_ms"] = (time.perf_counter() - t_start) * 1000
+        return {
+            "reply": REFUSAL_MESSAGE,
+            "citations": [],
+            "citation_diag": parse_citations(REFUSAL_MESSAGE, max_index=0)[1],
+            "refused": True,
+            "timing": timing,
+        }
 
     # 检索到的资料按 [编号] (来源) 格式化，便于引用校验
     numbered_blocks = []

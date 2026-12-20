@@ -46,12 +46,16 @@ def _clean_sessions():
 
 def test_chat_first_message_to_model_is_user(monkeypatch):
     """D（集成）：sessions 开头被注入 assistant 时，传给模型的 messages[1] 必须是 user。
-    messages[0] 是 system；第一条对话消息必须 user，不能是被污染的 assistant。"""
+    messages[0] 是 system；第一条对话消息必须 user，不能是被污染的 assistant。
+    判空检索后要走生成必须检索非空 + judge 能答，此处与拒答特性无关，检索给一条。"""
     seen: list[list[dict]] = []
+    monkeypatch.setattr(backend, "_judge_core", lambda q, r: False)
     monkeypatch.setattr(backend, "call_llm",
                         lambda msgs: (seen.append(msgs), "回答")[1])
     monkeypatch.setattr(backend.vector_store, "search_relevant_chunks",
-                        lambda q, k=3, timing=None: [])
+                        lambda q, k=3, timing=None: [{"content": "参考内容",
+                                                     "source": "t.txt",
+                                                     "chunk_no": 1, "score": 0.9}])
 
     session_id = "s_a"
     backend.sessions[session_id] = [{"role": "assistant", "content": "污染"}]

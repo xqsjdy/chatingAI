@@ -15,7 +15,7 @@ def test_no_score_rendering():
 
 
 def test_index_kept():
-    """c.index 只出现一次（引用区三要素只渲染一份，防死分支里重复残留）。"""
+    """c.index 只出现一次"""
     assert _html_text().count("c.index") == 1
 
 
@@ -54,3 +54,17 @@ def test_stream_endpoint_in_source():
 def test_stream_reader_trace():
     """S2：源码里有流式读取痕迹。"""
     assert ("getReader" in _html_text()) or ("ReadableStream" in _html_text())
+
+
+# ---- 前端 done 兜底：拒答路径正文来自 done.reply ----
+
+def test_done_branch_reads_reply():
+    """R1：done 分支里必须读取 data.reply（拒答路径正文的兜底来源）。"""
+    assert "data.reply" in _html_text()
+
+def test_done_fallback_uses_received_delta_flag():
+    """done 兜底写正文按 receivedDelta 判据，不得再按气泡内容判空。"""
+    html = _html_text()
+    assert "state.receivedDelta = true" in html
+    assert "!state.receivedDelta" in html
+    assert 'innerText.trim() === ""' not in html   # 防回退
